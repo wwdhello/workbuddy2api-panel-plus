@@ -1,0 +1,379 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
+)
+
+// 本文件覆盖「面板签发的临时 SK」在网关侧的完整口径：
+//   - 鉴权：临时 SK 能过 /v1/*（Bearer 与 x-api-key 两种头），过期/撤销各自 401 文案；
+//   - 准入：模型白名单不命中 → 403 且**不浪费一次上游调用**，三条协议信封一致；
+//   - 可见性：/v1/models 只列白名单内模型，/status 对临时 SK 一律 403；
+//   - 零回归：未注入 TempKeys 时行为与引入本功能前完全一致（只认管理员密钥）。
+
+// newTempKeyStore 构造纯内存临时 SK 仓库（path 为空 = 不落盘，测试不产生文件）。
+func newTempKeyStore(t *testing.T) *apikeys.Store {
+	t.Helper()
+	s, err := apikeys.New("")
+	if err != nil {
+		t.Fatalf("apikeys.New: %v", err)
+	}
+	return s
+}
+
+// issueTempKey 签发一把临时 SK 并返回元数据与明文（ttl=0 = 永不过期）。
+func issueTempKey(t *testing.T, s *apikeys.Store, models ...string) (apikeys.Key, string) {
+	t.Helper()
+	k, plain, err := s.Create("测试密钥", 0, models, "")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return k, plain
+}
+
+// tempKeyTestHandler 组装一个「管理员密钥 + 临时 SK 仓库 + 单 CN 号」的 handler。
+// cfg 由调用方补齐 Anthropic/Codex 映射等协议相关字段。
+func tempKeyTestHandler(t *testing.T, store *apikeys.Store, up *upstream.Client, cfg Config) *Handler {
+	t.Helper()
+	cfg.Pool = testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	cfg.Upstream = up
+	cfg.APIKey = "secret"
+	cfg.TempKeys = store
+	return NewHandler(cfg)
+}
+
+// resetModelsCache 清空包级模型目录缓存（dynamicModelsCache），并在用例结束时再清一次。
+// 本文件的假上游对任何路径都回聊天用 SSE/文本，模型目录探测必然失败并写入 5 分钟
+// 负缓存（lastFail）；不清理的话，同包后续用例（TestModelsEndpoint 等）会落在负缓存
+// 窗口里拿到空列表，看到的失败与被测逻辑毫无关系。
+func resetModelsCache(t *testing.T) {
+	t.Helper()
+	clear := func() {
+		dynamicModelsCache.Lock()
+		dynamicModelsCache.ids = nil
+		dynamicModelsCache.fetched = time.Time{}
+		dynamicModelsCache.lastFail = time.Time{}
+		dynamicModelsCache.Unlock()
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
+// openAIErrEnvelope 解析 OpenAI 错误信封（chat/responses 与 /status 共用这一形态）。
+func openAIErrEnvelope(t *testing.T, body []byte) (code, msg, typ string) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("not an error envelope: %v body=%s", err, body)
+	}
+	return env.Error.Code, env.Error.Message, env.Error.Type
+}
+
+// anthropicErrEnvelope 解析 Anthropic 错误信封（error.type / error.message）。
+func anthropicErrEnvelope(t *testing.T, body []byte) (typ, msg string) {
+	t.Helper()
+	var env struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("not an anthropic error envelope: %v body=%s", err, body)
+	}
+	if env.Type != "error" {
+		t.Fatalf("anthropic error envelope type=%q want error", env.Type)
+	}
+	return env.Error.Type, env.Error.Message
+}
+
+// TestTempKeyAuthAllowsChat 临时 SK 能正常走 chat，且成功请求被累加到该密钥的用量上
+// （Requests / TotalTokens / LastUsedAt）——面板「密钥」页的统计列完全依赖这三个字段。
+func TestTempKeyAuthAllowsChat(t *testing.T) {
+	store := newTempKeyStore(t)
+	k, plain := issueTempKey(t, store)
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+plain)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+
+	got, ok := store.Get(k.ID)
+	if !ok {
+		t.Fatal("temp key vanished from store")
+	}
+	if got.Requests != 1 {
+		t.Errorf("Requests=%d want 1", got.Requests)
+	}
+	// sseOK 末帧 usage.total_tokens=2：统计口径与账号用量同一来源（上游 usage）。
+	if got.TotalTokens != 2 {
+		t.Errorf("TotalTokens=%d want 2", got.TotalTokens)
+	}
+	if got.LastUsedAt.IsZero() {
+		t.Error("LastUsedAt should be set after a successful request")
+	}
+}
+
+// TestTempKeyExpiredAndRevoked 过期与撤销分开给文案，且 Anthropic 头（x-api-key）同判。
+// 混成一句 invalid api key 会让使用者反复重试；分开后对方能直接找管理员续期/问原因。
+func TestTempKeyExpiredAndRevoked(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	k, plain := issueTempKey(t, store)
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, anthropicSSEText, true })
+	h := tempKeyTestHandler(t, store, up, Config{AnthropicDefaultModel: "glm-5.2"})
+
+	// chat 请求（Bearer）
+	chatReq := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if err := store.ExpireNow(k.ID); err != nil {
+		t.Fatalf("ExpireNow: %v", err)
+	}
+	rec := chatReq()
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired: code=%d want 401 body=%s", rec.Code, rec.Body)
+	}
+	if _, msg, _ := openAIErrEnvelope(t, rec.Body.Bytes()); !strings.Contains(msg, "expired") {
+		t.Errorf("expired message=%q should mention expiry", msg)
+	}
+
+	// Anthropic 原生端点：Anthropic SDK 发 x-api-key，同一把过期密钥同样拒绝，
+	// 但错误信封必须是 Anthropic 形态（否则 SDK 解析失败，报错信息全丢）。
+	msgReq := httptest.NewRequest("POST", "/v1/messages",
+		strings.NewReader(`{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	msgReq.Header.Set("x-api-key", plain)
+	msgRec := httptest.NewRecorder()
+	h.ServeHTTP(msgRec, msgReq)
+	if msgRec.Code != http.StatusUnauthorized {
+		t.Fatalf("/v1/messages expired: code=%d want 401 body=%s", msgRec.Code, msgRec.Body)
+	}
+	if typ, m := anthropicErrEnvelope(t, msgRec.Body.Bytes()); typ != "authentication_error" || !strings.Contains(m, "expired") {
+		t.Errorf("/v1/messages expired: type=%q msg=%q", typ, m)
+	}
+
+	if err := store.Revoke(k.ID); err != nil {
+		t.Fatalf("Revoke: %v", err)
+	}
+	rec = chatReq()
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked: code=%d want 401 body=%s", rec.Code, rec.Body)
+	}
+	code, msg, _ := openAIErrEnvelope(t, rec.Body.Bytes())
+	if code != "invalid_api_key" || !strings.Contains(msg, "revoked") {
+		t.Errorf("revoked: code=%q msg=%q", code, msg)
+	}
+
+	// 管理员密钥不受临时 SK 状态影响（同一实例共用 auth 层）。
+	adminReq := httptest.NewRequest("GET", "/v1/models", nil)
+	adminReq.Header.Set("Authorization", "Bearer secret")
+	adminRec := httptest.NewRecorder()
+	h.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin key: code=%d body=%s", adminRec.Code, adminRec.Body)
+	}
+}
+
+// TestTempKeyModelNotAllowedChat 白名单不命中 → 403 且**零上游调用**：
+// 先占一次账号在途名额再被拒，既浪费并发额度，也会让用量账本多一次无意义失败。
+func TestTempKeyModelNotAllowedChat(t *testing.T) {
+	store := newTempKeyStore(t)
+	k, plain := issueTempKey(t, store, "cn:deepseek*")
+	var calls int32
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		atomic.AddInt32(&calls, 1)
+		return 200, sseOK, true
+	})
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	chat := func(model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := chat("glm-5.2")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("denied model: code=%d want 403 body=%s", rec.Code, rec.Body)
+	}
+	if code, msg, _ := openAIErrEnvelope(t, rec.Body.Bytes()); code != "model_not_allowed" || !strings.Contains(msg, "glm-5.2") {
+		t.Errorf("denied model: code=%q msg=%q", code, msg)
+	}
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Errorf("upstream calls=%d want 0 (must reject before picking an account)", got)
+	}
+	if got, _ := store.Get(k.ID); got.Requests != 0 {
+		t.Errorf("Requests=%d want 0 (denied requests must not be billed to the key)", got.Requests)
+	}
+
+	// 通配前缀命中（"cn:deepseek*" 覆盖 cn:deepseek-v4-flash）。
+	if rec := chat("deepseek-v4-flash"); rec.Code != http.StatusOK {
+		t.Fatalf("allowed model: code=%d body=%s", rec.Code, rec.Body)
+	}
+}
+
+// TestTempKeyModelNotAllowedBridges 白名单在 Anthropic / Responses 桥接上同口径：
+// 桥接把 chatCompletions 的 OpenAI 错误信封再翻译一次（403 → permission_error），
+// 客户端拿到的是各自协议的「无权限」而不是玄学的 500。
+func TestTempKeyModelNotAllowedBridges(t *testing.T) {
+	store := newTempKeyStore(t)
+	_, plain := issueTempKey(t, store, "cn:gemini-*")
+	var calls int32
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		atomic.AddInt32(&calls, 1)
+		return 200, anthropicSSEText, true
+	})
+	h := tempKeyTestHandler(t, store, up, Config{
+		AnthropicDefaultModel: "glm-5.2",
+		CodexDefaultModel:     "glm-5.2",
+	})
+
+	// Anthropic：claude-* 映射到 glm-5.2（cn），白名单只给 gemini* → 403。
+	msgReq := httptest.NewRequest("POST", "/v1/messages",
+		strings.NewReader(`{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	msgReq.Header.Set("Authorization", "Bearer "+plain)
+	msgRec := httptest.NewRecorder()
+	h.ServeHTTP(msgRec, msgReq)
+	if msgRec.Code != http.StatusForbidden {
+		t.Fatalf("/v1/messages: code=%d want 403 body=%s", msgRec.Code, msgRec.Body)
+	}
+	if typ, msg := anthropicErrEnvelope(t, msgRec.Body.Bytes()); typ != "permission_error" || !strings.Contains(msg, "glm-5.2") {
+		t.Errorf("/v1/messages: type=%q msg=%q", typ, msg)
+	}
+
+	// Responses（Codex）：gpt-5-codex 兜底映射到 glm-5.2 → 同样 403 permission_error。
+	respReq := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-5-codex","input":"hi"}`))
+	respReq.Header.Set("Authorization", "Bearer "+plain)
+	respRec := httptest.NewRecorder()
+	h.ServeHTTP(respRec, respReq)
+	if respRec.Code != http.StatusForbidden {
+		t.Fatalf("/v1/responses: code=%d want 403 body=%s", respRec.Code, respRec.Body)
+	}
+	if _, _, typ := openAIErrEnvelope(t, respRec.Body.Bytes()); typ != "permission_error" {
+		t.Errorf("/v1/responses: type=%q want permission_error (body=%s)", typ, respRec.Body)
+	}
+
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Errorf("upstream calls=%d want 0", got)
+	}
+}
+
+// TestTempKeyModelsFilteredAndStatusForbidden 可见性边界：
+//   - /v1/models 对临时 SK 只列白名单内的模型（客户端普遍「先查列表再选模型」，
+//     列出不可用的只会让使用者点下去撞 403）；管理员看到全量；
+//   - /status 是账号池运维视图（余额/积分/模型锁），临时 SK 一律 403。
+func TestTempKeyModelsFilteredAndStatusForbidden(t *testing.T) {
+	resetModelsCache(t)
+
+	const catalog = `{"code":0,"data":{"models":[{"id":"dyn-model-a"},{"id":"dyn-model-b"},{"id":"glm-9.9"}],` +
+		`"agents":[{"name":"cli","models":["dyn-model-a","dyn-model-b","glm-9.9"]}]}}`
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, catalog, false })
+	store := newTempKeyStore(t)
+	_, plain := issueTempKey(t, store, "cn:dyn-model-a")
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	get := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := get("/v1/models", plain)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("temp key /v1/models: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var tempList struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tempList); err != nil {
+		t.Fatalf("decode temp models: %v", err)
+	}
+	if len(tempList.Data) != 1 || tempList.Data[0]["id"] != "cn:dyn-model-a" {
+		t.Fatalf("temp key should only see its whitelist, got %v", tempList.Data)
+	}
+
+	rec = get("/v1/models", "secret")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin /v1/models: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var adminList struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &adminList); err != nil {
+		t.Fatalf("decode admin models: %v", err)
+	}
+	if len(adminList.Data) != 3 {
+		t.Fatalf("admin should see the full catalog (3), got %d: %v", len(adminList.Data), adminList.Data)
+	}
+
+	if rec := get("/status", plain); rec.Code != http.StatusForbidden {
+		t.Fatalf("temp key /status: code=%d want 403 body=%s", rec.Code, rec.Body)
+	} else if code, _, _ := openAIErrEnvelope(t, rec.Body.Bytes()); code != "forbidden" {
+		t.Errorf("temp key /status: code=%q want forbidden", code)
+	}
+	if rec := get("/status", "secret"); rec.Code != http.StatusOK {
+		t.Fatalf("admin /status: code=%d body=%s", rec.Code, rec.Body)
+	}
+}
+
+// TestTempKeyNoStoreBehavesAsBefore 未注入 TempKeys（老配置/裸用）时零回归：
+// sk- 前缀的随机串依旧 401，管理员密钥照常放行。
+func TestTempKeyNoStoreBehavesAsBefore(t *testing.T) {
+	resetModelsCache(t)
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := NewHandler(Config{
+		Pool:     testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream: up,
+		APIKey:   "secret",
+	})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-anything")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("random sk- key without store: code=%d want 401", rec.Code)
+	}
+
+	adminReq := httptest.NewRequest("GET", "/v1/models", nil)
+	adminReq.Header.Set("Authorization", "Bearer secret")
+	adminRec := httptest.NewRecorder()
+	h.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin key: code=%d body=%s", adminRec.Code, adminRec.Body)
+	}
+}

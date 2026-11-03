@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
@@ -60,6 +61,11 @@ type Config struct {
 	Usage *usage.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
 	RequestLog *reqlog.Recorder
+
+	// TempKeys 临时 SK 仓库（面板「密钥」页签发/撤销/改期/限模型）。nil = 未启用，
+	// 对应接口返回 501；与 server.Config.TempKeys 必须是同一个实例，否则面板撤销
+	// 后网关侧仍在放行（两者共享 apikeys.Store 的内存表与落盘文件）。
+	TempKeys *apikeys.Store
 
 	// ProbeFile 模型输出上限探测结果文件（scripts/probe_max_tokens.py --panel-out
 	// 写入；空或文件不存在 = model_probes 端点返回空集，面板不显示任何实测标注）。
@@ -184,6 +190,15 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.withAuth(p.modelProbes))
+	// 临时 SK 管理（apikeys.go）：签发只返回一次明文，其余操作只动元数据。
+	p.mux.HandleFunc("GET /panel/api/apikeys", p.withAuth(p.apiKeys))
+	p.mux.HandleFunc("POST /panel/api/apikeys", p.withAuth(p.apiKeyCreate))
+	p.mux.HandleFunc("GET /panel/api/apikeys/models", p.withAuth(p.apiKeyModels))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/update", p.withAuth(p.apiKeyUpdate))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/revoke", p.withAuth(p.apiKeyRevoke))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/restore", p.withAuth(p.apiKeyRestore))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/expire", p.withAuth(p.apiKeyExpire))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/delete", p.withAuth(p.apiKeyDelete))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
 }

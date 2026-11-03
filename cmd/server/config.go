@@ -188,6 +188,16 @@ type Config struct {
 		ModelMap map[string]string `json:"model_map"`
 	} `json:"codex"`
 
+	// APIKeys 面板签发的临时 SK（用户级密钥）配置。
+	// 与 api_key（管理员密钥）是两层：临时 SK 只能调 /v1/*、可设到期、可限模型，
+	// 不能进面板。开关只看 File 是否为空——为空时沿用与 state 文件同目录的
+	// apikeys.json（缺省行为，运维不需要为开箱即用额外写配置）。
+	APIKeys struct {
+		// File 临时 SK 落盘路径；空 = 与 state_file 同目录的 apikeys.json。
+		// 文件里只存 SHA-256 摘要，不存明文。
+		File string `json:"file"`
+	} `json:"apikeys"`
+
 	Upstash struct {
 		URL   string `json:"url"`   // 空 = 纯内存模式；支持完整 rediss:// URL 或 https://xxx.upstash.io host
 		Token string `json:"token"` // url 非完整连接串时用于组装 rediss://default:<token>@<host>:6379

@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
@@ -31,11 +33,21 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.0-panel"
+const appVersion = "1.14.0-panel"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
 func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
+
+// apiKeysPathFor 由 state 文件路径推出临时 SK 文件路径：同目录、文件名 apikeys.json。
+// 与 usage.json/output_probes.json 同一规则：state_file 搬走，密钥表跟着搬走，
+// 不需要为它单独加配置项（config.apikeys.file 非空时才覆盖）。
+func apiKeysPathFor(stateFile, configured string) string {
+	if v := strings.TrimSpace(configured); v != "" {
+		return v
+	}
+	return stateSibling(stateFile, "apikeys.json")
+}
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
 // usage.json（用量记录）与 output_probes.json（模型上限探测）共用本规则。
@@ -262,6 +274,18 @@ func main() {
 		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
 	}
 
+	// 临时 SK 仓库：与 state 文件同目录（apikeys.json），只存 SHA-256 摘要。
+	// 加载失败（文件损坏/不可读）直接 Fatal——宁可起不来，也不要静默按空表运行，
+	// 否则所有借出去的密钥都会突然 401，而管理员在面板上看到的是「列表为空」。
+	keysPath := apiKeysPathFor(cfg.StateFile, cfg.APIKeys.File)
+	keys, err := apikeys.New(keysPath)
+	if err != nil {
+		log.Fatalf("load apikeys: %v", err)
+	}
+	keys.Start()
+	defer keys.Stop()
+	log.Printf("[apikeys] 临时 SK 仓库已加载: %s（面板「密钥」页签发）", keysPath)
+
 	pn := panel.New(panel.Config{
 		Pool:        p,
 		Usage:       rec,
@@ -277,6 +301,7 @@ func main() {
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
+		TempKeys:   keys,
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
 			return Load(*cfgPath)
@@ -316,6 +341,8 @@ func main() {
 		// Responses API（Codex）端点模型映射（/v1/responses）。
 		CodexDefaultModel: cfg.Codex.DefaultModel,
 		CodexModelMap:     cfg.Codex.ModelMap,
+		// 面板签发的临时 SK：与 panel.Config.TempKeys 同一实例（面板撤销即时生效）。
+		TempKeys: keys,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -540,6 +567,9 @@ func restartRequiredFields(c *Config) []string {
 	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
 	out = append(out, "server.read_timeout")
+	// 临时 SK 文件路径在装配期被 apikeys.Store 捕获（打开的文件/落盘目标），
+	// 之后每 30s flusher 都往那个路径写——改路径不重启会把数据写到旧文件。
+	out = append(out, "apikeys.file")
 	return out
 }
 

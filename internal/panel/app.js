@@ -13,6 +13,13 @@ let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
+/* 临时 SK（密钥页）：服务端返回的原始记录 + 视图内筛选状态。
+   记录里没有明文（服务端只存摘要），明文只在签发响应里出现一次。 */
+let akAll = [];
+let akFilter = { q: '', status: '' };
+let akEditingId = '';          // 非空 = 弹窗处于「编辑」模式
+let akModelCache = null;       // /panel/api/apikeys/models 的模型清单（建/编辑弹窗共用）
+let akPlainKey = '';           // 最近一次签发的明文（仅本页内存，刷新即失）
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
 
 const $ = id => document.getElementById(id);
@@ -338,13 +345,14 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', apikeys: '密钥', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
   if (v === 'models' && !$('mdBody').children.length) loadModels();
+  if (v === 'apikeys') loadApiKeys();
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
@@ -3057,3 +3065,297 @@ if ($('btnExp')) $('btnExp').onclick = () => loadExpiry(true);
 
 // 「刷新」始终实时查（显式 force，不依赖事件对象真值）
 if ($('btnPk')) $('btnPk').onclick = () => loadPackages(true);
+
+/* ── 密钥（临时 SK）─────────────────────────────────────────────────
+   诉求：把网关借给别人用，但不想让对方进管理面板。
+     - 只能调 /v1/*（chat / responses / messages / models），进 /panel/ 与 /status 都 401/403；
+     - 可设到期（相对时长或指定时刻）、可「立即到期」、可撤销、可删除；
+     - 可限定可用模型（留空 = 不限）。
+   明文只在签发响应里出现一次：服务端只存 SHA-256 摘要（internal/apikeys），
+   因此本页永远不显示明文，也「找回」不了——这是设计，不是缺陷。 */
+
+const AK_STATUS = {
+  active: { cls: 'ok', text: '生效中' },
+  expired: { cls: 'mute', text: '已到期' },
+  revoked: { cls: 'bad', text: '已撤销' },
+};
+
+async function loadApiKeys() {
+  const tb = $('akBody');
+  if (!tb) return;
+  if (!tb.children.length) tb.innerHTML = '<tr><td colspan="9"><div class="empty">读取中…</div></td></tr>';
+  try {
+    const d = await api('apikeys');
+    akAll = d.keys || [];
+    renderApiKeys();
+  } catch (e) {
+    akAll = [];
+    tb.innerHTML = '<tr><td colspan="9"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    $('akNote').textContent = '读取失败';
+    $('akCount').textContent = '';
+  }
+}
+
+// akMatch 搜索 + 状态筛选（与模型页同口径：空格分词 AND）。
+function akMatch(k) {
+  if (akFilter.status && k.status !== akFilter.status) return false;
+  const q = (akFilter.q || '').toLowerCase().trim();
+  if (!q) return true;
+  const text = [k.name, k.note, k.prefix, k.id, (k.models || []).join(' ')].filter(Boolean).join(' ').toLowerCase();
+  for (const kw of q.split(/\s+/).filter(Boolean)) if (!text.includes(kw)) return false;
+  return true;
+}
+
+// akExpiryCell 到期列：剩余时长优先（运维关心「还能用多久」），已到期/撤销显示原因。
+function akExpiryCell(k) {
+  if (k.status === 'revoked') {
+    return '<span class="tag bad">已撤销</span><div class="id">' + esc(fmtLocalDateTime(parseAPITime(k.revoked_at))) + '</div>';
+  }
+  const at = parseAPITime(k.expires_at);
+  if (!at) return '<span class="tag ok">永不过期</span>';
+  const left = at - Date.now();
+  if (left <= 0) return '<div>' + esc(fmtLocalDateTime(at)) + '</div><div class="id">已到期</div>';
+  const mins = Math.floor(left / 60000);
+  const leftText = mins < 60 ? (mins + ' 分钟后')
+    : mins < 1440 ? (Math.floor(mins / 60) + ' 小时后')
+      : (Math.floor(mins / 1440) + ' 天后');
+  return '<div>' + esc(fmtLocalDateTime(at)) + '</div><div class="id">剩 ' + esc(leftText) + '</div>';
+}
+
+// akModelsCell 白名单展示：空 = 不限；否则最多展示 3 条，其余折叠成 +N。
+function akModelsCell(k) {
+  const ms = k.models || [];
+  if (!ms.length) return '<span class="tag mute">不限</span>';
+  const head = ms.slice(0, 3).map(m => '<span class="tag warn" style="margin:1px 2px 1px 0">' + esc(m) + '</span>').join('');
+  const rest = ms.length > 3 ? '<span class="id"> +' + (ms.length - 3) + '</span>' : '';
+  return '<span style="white-space:normal">' + head + rest + '</span>';
+}
+
+// akActionsCell 操作按钮：按状态给不同动作（撤销/删除互斥语义不同，不能只给一个）。
+function akActionsCell(k) {
+  const b = [];
+  b.push('<button class="xs ghost" data-ak="edit" data-id="' + esc(k.id) + '">编辑</button>');
+  if (k.status === 'active') {
+    b.push('<button class="xs ghost" data-ak="expire" data-id="' + esc(k.id) + '">立即到期</button>');
+    b.push('<button class="xs ghost" data-ak="revoke" data-id="' + esc(k.id) + '">撤销</button>');
+  } else if (k.status === 'revoked') {
+    b.push('<button class="xs ghost" data-ak="restore" data-id="' + esc(k.id) + '">恢复</button>');
+  }
+  b.push('<button class="xs ghost" data-ak="delete" data-id="' + esc(k.id) + '">删除</button>');
+  return b.join(' ');
+}
+
+function renderApiKeys() {
+  const tb = $('akBody');
+  if (!tb) return;
+  const list = akAll.filter(akMatch);
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="9"><div class="empty">' + (akAll.length ? '没有符合筛选条件的密钥' : '还没有临时密钥，点右上角「签发新密钥」') + '</div></td></tr>';
+  } else {
+    tb.innerHTML = list.map(k => {
+      const st = AK_STATUS[k.status] || { cls: 'mute', text: k.status };
+      return '<tr>' +
+        '<td class="who"><div class="nm">' + esc(k.name || '—') + '</div>' +
+        (k.note ? '<div class="id">' + esc(k.note) + '</div>' : '') + '</td>' +
+        '<td><code>' + esc(k.prefix || '') + '</code></td>' +
+        '<td><span class="tag ' + st.cls + '">' + esc(st.text) + '</span></td>' +
+        '<td>' + akModelsCell(k) + '</td>' +
+        '<td>' + akExpiryCell(k) + '</td>' +
+        '<td class="num">' + (k.requests || 0) + '</td>' +
+        '<td class="num">' + (k.total_tokens ? fmtTok(k.total_tokens) : '—') + '</td>' +
+        '<td>' + esc(ago(k.last_used_at)) + (k.last_ip ? '<div class="id">' + esc(k.last_ip) + '</div>' : '') + '</td>' +
+        '<td style="white-space:nowrap">' + akActionsCell(k) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+  const active = akAll.filter(k => k.status === 'active').length;
+  $('akCount').textContent = list.length + ' / ' + akAll.length + ' 条';
+  $('akNote').textContent = akAll.length ? (active + ' 把生效中') : '暂无密钥';
+}
+
+/* 表格事件委托：按钮是 innerHTML 生成的，逐个绑 onclick 每次渲染都要重绑且易漏。 */
+const akBody = $('akBody');
+if (akBody) {
+  akBody.addEventListener('click', async e => {
+    const btn = e.target.closest('button[data-ak]');
+    if (!btn) return;
+    const id = btn.dataset.id, act = btn.dataset.ak;
+    if (act === 'edit') { openAkDialog(id); return; }
+    if (act === 'delete' && !confirm('删除会把这把密钥的记录彻底移除（不留痕）。若只是想停用，请用「撤销」或「立即到期」。确认删除？')) return;
+    if (act === 'revoke' && !confirm('撤销后使用者立刻无法调用（记录保留，可再恢复）。确认撤销？')) return;
+    if (act === 'expire' && !confirm('立即到期：使用者立刻无法调用，且到期时间会改为现在。确认？')) return;
+    btn.disabled = true;
+    try {
+      await api('apikeys/' + encodeURIComponent(id) + '/' + act, { method: 'POST' });
+      toast('已' + ({ revoke: '撤销', restore: '恢复', expire: '设为到期', delete: '删除' }[act] || act), 'ok');
+      await loadApiKeys();
+    } catch (err) {
+      toast('操作失败：' + err.message, 'bad');
+    }
+    btn.disabled = false;
+  });
+}
+
+// ensureAkModels 拉一次模型目录填进多选框（同一次会话复用，避免反复打上游）。
+// 拉取失败不阻塞签发：留空白名单 = 不限制模型，本身就是合法用法。
+async function ensureAkModels() {
+  const sel = $('akModels');
+  if (!sel) return;
+  if (akModelCache) return;
+  sel.innerHTML = '<option disabled>正在查询模型目录…</option>';
+  try {
+    const d = await api('apikeys/models');
+    akModelCache = d.models || [];
+    if (!akModelCache.length) {
+      sel.innerHTML = '<option disabled>上游未返回模型（留空 = 不限制）</option>';
+      return;
+    }
+    sel.innerHTML = akModelCache.map(m => '<option value="' + esc(m.id) + '">' + esc(m.id) + (m.name ? ' · ' + esc(m.name) : '') + '</option>').join('');
+  } catch (e) {
+    akModelCache = [];
+    sel.innerHTML = '<option disabled>模型目录查询失败（' + esc(e.message) + '）· 留空即可不限制</option>';
+  }
+}
+
+// akSelectedModels 读多选框当前选中项（全不选 = 不限制）。
+function akSelectedModels() {
+  const sel = $('akModels');
+  if (!sel) return [];
+  return Array.from(sel.selectedOptions || []).map(o => o.value).filter(Boolean);
+}
+
+function akSetSelectedModels(models) {
+  const sel = $('akModels');
+  if (!sel) return;
+  const want = new Set(models || []);
+  let matched = 0;
+  Array.from(sel.options || []).forEach(o => {
+    o.selected = want.has(o.value);
+    if (o.selected) matched++;
+  });
+  // 白名单里可能有目录中已下架的模型（或手写的通配如 "cn:deepseek*"）：
+  // 补一个合成选项出来，否则「编辑保存」会把它悄悄丢掉。
+  (models || []).forEach(m => {
+    if (!Array.from(sel.options).some(o => o.value === m)) {
+      const o = document.createElement('option');
+      o.value = m; o.textContent = m + '（目录中未列出）'; o.selected = true;
+      sel.appendChild(o);
+    }
+  });
+  return matched;
+}
+
+// openAkDialog 打开签发/编辑弹窗。id 非空 = 编辑（此时不显示明文，也不需要）。
+function openAkDialog(id) {
+  akEditingId = id || '';
+  $('akErr').hidden = true;
+  if (akEditingId) {
+    const k = akAll.find(x => x.id === akEditingId);
+    $('akName').value = k ? k.name : '';
+    $('akNoteInput').value = k ? (k.note || '') : '';
+    $('akTTL').value = 'custom';
+    $('akAtWrap').hidden = false;
+    const at = k ? parseAPITime(k.expires_at) : 0;
+    $('akAt').value = at ? toLocalInputValue(at) : '';
+  } else {
+    $('akName').value = '';
+    $('akNoteInput').value = '';
+    $('akTTL').value = '24';
+    $('akAtWrap').hidden = true;
+    $('akAt').value = '';
+  }
+  $('akVeil').classList.add('on');
+  ensureAkModels().then(() => akSetSelectedModels(akEditingId ? ((akAll.find(x => x.id === akEditingId) || {}).models || []) : []));
+}
+
+function closeAkDialog() { $('akVeil').classList.remove('on'); akEditingId = ''; }
+
+// toLocalInputValue 把毫秒时间转成 datetime-local 需要的 "YYYY-MM-DDTHH:MM"（本地时区）。
+function toLocalInputValue(ms) {
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+async function submitAkDialog() {
+  const btn = $('btnAkCreate');
+  const ttlRaw = $('akTTL').value;
+  const models = akSelectedModels();
+  const body = {
+    name: $('akName').value.trim(),
+    note: $('akNoteInput').value.trim(),
+    models,
+  };
+  if (ttlRaw === 'custom') {
+    // 空 = 永不过期（update 侧把空串当作「改为永不过期」）。
+    body.expires_at = $('akAt').value || '';
+  } else {
+    body.ttl_hours = Number(ttlRaw) || 0;
+  }
+  if (ttlRaw === 'custom' && $('akAt').value) {
+    const at = new Date($('akAt').value).getTime();
+    if (!Number.isFinite(at) || at <= Date.now()) {
+      $('akErr').textContent = '到期时间必须晚于现在';
+      $('akErr').hidden = false;
+      return;
+    }
+  }
+  btn.disabled = true;
+  try {
+    if (akEditingId) {
+      // 编辑：只提交到期与白名单（+ 名称/备注），不产生新明文。
+      await api('apikeys/' + encodeURIComponent(akEditingId) + '/update', { method: 'POST', body: JSON.stringify(body) });
+      toast('已更新', 'ok');
+      closeAkDialog();
+      await loadApiKeys();
+    } else {
+      const d = await api('apikeys', { method: 'POST', body: JSON.stringify(body) });
+      closeAkDialog();
+      showAkPlain(d.key, d.record);
+      await loadApiKeys();
+    }
+  } catch (e) {
+    $('akErr').textContent = e.message;
+    $('akErr').hidden = false;
+  }
+  btn.disabled = false;
+}
+
+// showAkPlain 一次性明文弹窗：只在内存里放着，关闭即丢弃（服务端也找不回）。
+function showAkPlain(plain, rec) {
+  akPlainKey = plain || '';
+  $('akPlainBox').textContent = akPlainKey;
+  const bits = [];
+  if (rec && rec.name) bits.push('名称：' + rec.name);
+  if (rec && rec.expires_at) bits.push('到期：' + fmtLocalDateTime(parseAPITime(rec.expires_at)));
+  else bits.push('到期：永不过期');
+  if (rec && (rec.models || []).length) bits.push('可用模型：' + rec.models.join(', '));
+  else bits.push('可用模型：不限制');
+  $('akPlainMeta').textContent = bits.join(' · ');
+  $('akPlainVeil').classList.add('on');
+}
+
+if ($('btnAkRefresh')) $('btnAkRefresh').onclick = () => loadApiKeys();
+if ($('btnAkNew')) $('btnAkNew').onclick = () => openAkDialog('');
+if ($('btnAkCancel')) $('btnAkCancel').onclick = closeAkDialog;
+if ($('btnAkCreate')) $('btnAkCreate').onclick = submitAkDialog;
+if ($('akTTL')) $('akTTL').onchange = () => { $('akAtWrap').hidden = $('akTTL').value !== 'custom'; };
+if ($('akQ')) $('akQ').oninput = e => { akFilter.q = e.target.value; renderApiKeys(); };
+if ($('akStatus')) $('akStatus').onchange = e => { akFilter.status = e.target.value; renderApiKeys(); };
+if ($('btnAkCopy')) {
+  $('btnAkCopy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(akPlainKey);
+      toast('已复制到剪贴板', 'ok');
+    } catch (e) {
+      toast('复制失败，请手动选中复制', 'bad');
+    }
+  };
+}
+if ($('btnAkPlainClose')) {
+  $('btnAkPlainClose').onclick = () => {
+    $('akPlainVeil').classList.remove('on');
+    $('akPlainBox').textContent = '';
+    akPlainKey = '';
+  };
+}

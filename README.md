@@ -170,6 +170,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖） |
 | **原生 Anthropic Messages 端点** | 新增 `POST /v1/messages` 与 `POST /v1/messages/count_tokens`：Claude Code / Anthropic SDK 可直接接入。**协议翻译层**——请求翻译成既有 OpenAI chat 请求，复用同一条选号 / 轮转 / 冷却 / 熔断 / 会话粘性 / 在途租约 / 统计 / 成本记账管线，响应再翻译回 Anthropic 协议；流式与非流式均覆盖，双头鉴权（`Authorization: Bearer` 或 `x-api-key`）。详见 [`REVIEW_ANTHROPIC_MESSAGES.md`](REVIEW_ANTHROPIC_MESSAGES.md) |
 | **原生 OpenAI Responses API 端点** | 新增 `POST /v1/responses`：Codex CLI / Responses SDK 可直接接入。同样为**协议翻译层**，复用 chat 全链路；`instructions` / `input`（字符串或 item 数组）/ 扁平 `tools` / `function_call(_output)` 双向翻译，流式按官方事件序列（`response.created` → … → `response.completed`，`sequence_number` 从 0）输出，`[DONE]` 不外泄。详见 [`REVIEW_CODEX_RESPONSES.md`](REVIEW_CODEX_RESPONSES.md) |
+| **临时 SK 管理（密钥页）** | 面板「密钥」视图签发**用户级临时密钥**给不想让进后台的人：可设到期（相对时长 / 指定时刻）、可「立即到期」、可撤销 / 恢复 / 删除，可限定可用模型白名单（`cn:deepseek*` 前缀通配）。服务端只存 SHA-256 摘要，明文只在签发响应里显示一次；临时 SK 只能调 `/v1/*`，进 `/panel/` 与 `/status` 直接 403，`/v1/models` 只列白名单内模型，越权模型在选号前就 403（零上游调用）。详见 [`REVIEW_API_KEYS.md`](REVIEW_API_KEYS.md) |
 
 ### 同步上游
 
@@ -379,6 +380,7 @@ curl -sN http://localhost:7863/v1/responses \
 | `api_key` | 空 | 网关鉴权密钥；**空 = 不鉴权直接放行**（公网必须设置） |
 | `auth_dir` | `./auths` | 账号凭证目录 |
 | `state_file` | `./data/state.json` | 账号池状态持久化文件 |
+| `apikeys.file` | 空 | 临时 SK（面板「密钥」页签发的用户级密钥）落盘路径；**空 = 与 `state_file` 同目录的 `apikeys.json`**。文件只存 SHA-256 摘要与元数据，不存明文。改动需重启（路径在装配期被仓库捕获） |
 | `server.read_timeout` | `300s` | 入站请求读取（含 body 上传）总时长上限；大上下文/文件块经反代转发超时会 400 `read body: i/o timeout`；`0` = 不限制；改动需重启（#100） |
 | `panel.package_detail_limit` | `5` | 积分构成页单账号默认展示的最早到期包数；其余未用完包与已用完包聚合折叠 |
 | `logging.request_archive_enabled` | `true` | 请求元数据 JSONL 归档开关；不记录提示词、响应正文或 Authorization |
@@ -653,7 +655,7 @@ http://127.0.0.1:7863/panel/
 ```
 
 鉴权与 API 同口径：`api_key` 非空时面板要求输入一次密钥（浏览器 localStorage 记住）；为空则直接可用。
-界面支持**明暗主题切换**（首次跟随系统偏好，点击按钮两态翻转并记住选择），左侧导航七个视图：
+界面支持**明暗主题切换**（首次跟随系统偏好，点击按钮两态翻转并记住选择），左侧导航八个视图：
 
 | 视图 | 功能 |
 |---|---|
@@ -662,6 +664,7 @@ http://127.0.0.1:7863/panel/
 | **积分构成** | **积分到期分布**（按批次到期日聚合，颜色区分账号）+ **账号对比**（按来源归并的面额 / 余额 / 包数卡片与混合构成条）+ 逐包明细（按到期日排序，默认展开最近到期的 `panel.package_detail_limit` 个，其余与已用完的包折叠） |
 | **任务中心** | 成长任务队列：一键扫描全部账号待办 → 按账号排队执行（账号内串行，账号间可选并发 1-3），进度实时更新；另含开学季券码查询。详见 [任务中心](#-任务中心面板新视图) |
 | **模型与档位** | 实时查询上游：每模型的积分倍率（含限时免费 / 夜间折扣等**生效价**与划线牌价）、默认思考档、支持的档位（含「off（可关）」）、上下文长度与最大输出；存在探测数据时最大输出列显示**实测上限与钳制告警**（见「探测模型真实输出上限」）。支持**按条件查询**：关键词（ID / 名称 / 描述 / 厂商 / 标签，空格分词 AND）、域（CN / Global）、能力（工具 / 视觉 / 思考 / 默认）、思考档位、价格（折扣 / 限时免费 / 打折），以及按倍率 / 上下文 / 最大输出 / ID 排序 |
+| **密钥** | 临时 SK 管理：签发（一次显示明文）/ 列表（名称·备注·前缀·状态·可用模型·到期·请求数·Token·最近使用与来源 IP）/ 编辑（改期、改白名单、改名与备注）/ 立即到期 / 撤销 / 恢复 / 删除；支持按名称·备注·前缀·模型搜索与按状态筛选。**明文不可找回**（服务端只存摘要），只能重新签发 |
 | **配置** | 在线编辑 config.json：服务（监听地址 / API 密钥 / 单账号明细条数）、定时任务（签到 / 保活 / 旅行 / 活跃 / 成长任务五类时点与开关 + 余额刷新间隔）、账号池与流量治理、上游与高级（超时 / 出站 UA / 提示词模式 / 指纹脱敏 / 粘性路由）、日志（调用来源记录开关） |
 | **运行日志** | **请求记录表**（时间 / 结果 / 模型 / 账号 / **来源 IP** / **User-Agent** / 耗时 / Token / 积分 / 请求 ID），支持按 IP·UA·模型·账号·请求 ID 与结果筛选、读取条数、时间范围；下方 **运行日志** 按「任务 / 对话 / 系统」分频道，可开关自动滚动 |
 
@@ -699,6 +702,7 @@ http://127.0.0.1:7863/panel/
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
 | 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` |
 | 写入 | `POST config`（校验 → 落盘 → 热应用，返回需重启字段清单）· `POST usage/save`（立即把内存用量落盘） |
+| 临时 SK | `GET apikeys` · `GET apikeys/models`（可用模型目录，供白名单多选）· `POST apikeys`（签发，响应含一次性明文 `key`）· `POST apikeys/{id}/update`（改期 / 改模型 / 改名与备注）· `POST apikeys/{id}/revoke` · `restore` · `expire` · `delete` |
 
 账号运维操作均落到池既有入口（`Revive`/`Disable`/`Remove` 等），与 `/status` 观测口径一致。
 
@@ -707,6 +711,81 @@ http://127.0.0.1:7863/panel/
 **鉴权实现**：`internal/httpauth` 统一 server 与 panel 的 Bearer 校验，使用 SHA-256 摘要 + `subtle.ConstantTimeCompare` 常量时间比较（避免逐字节比较泄露密钥信息）；上游返回的 `uid` 经白名单校验（`[A-Za-z0-9_-]`，长度 ≤64）后才用于拼凭证文件名，防止路径穿越。
 
 > ⚠️ 公网部署提示：服务自身只提供明文 HTTP，**请务必置于 HTTPS 反向代理之后**（Nginx/Caddy 等）并配置访问限流；仅本机或私有网络使用时可直接运行。
+
+## 🔑 临时 SK（借给他人用的用户级密钥）
+
+网关有两层密钥，作用范围**不重叠**：
+
+| | 管理员密钥（`api_key`） | 临时 SK（面板「密钥」页签发） |
+|---|---|---|
+| 来源 | `config.json` / 面板配置页 | 面板签发，落盘 `data/apikeys.json` |
+| 能进 `/panel/` | ✅ | ❌（401，面板只认管理员密钥） |
+| 能看 `/status` | ✅ | ❌（403 `forbidden`：账号池细节是管理员视图） |
+| 能调 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` | ✅ 不限模型 | ✅ 受白名单约束 |
+| `/v1/models` | 全量目录 | 只列白名单内模型 |
+| 到期 / 撤销 | 改 `api_key` 即全体失效 | 单把独立，可设到期、可随时撤销 |
+
+> 什么时候用它：把网关借给同事 / 朋友 / 外包，但不想让对方进后台看账号池、改配置、动别人的号。
+
+### 签发
+
+面板「密钥」页右上角**签发新密钥**：填名称（给谁用）、有效期（1 小时 / 24 小时 / 7 天 / 30 天 / 永不过期 / 自定义时刻）、可用模型（不选 = 不限制）、备注。签发后弹窗**只显示一次明文**，关掉就再也找不回来（服务端只存摘要）。
+
+脚本化签发：
+
+```bash
+curl -s http://127.0.0.1:7863/panel/api/apikeys \
+  -H "Authorization: Bearer $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"张三","ttl_hours":24,"models":["cn:deepseek*"],"note":"外包，11/5 交付"}'
+# => {"ok":true,"key":"sk-xxxxxxxx...","record":{"id":"k_ab12cd34ef56","prefix":"sk-xxxxxxxx",...,"status":"active"}}
+```
+
+`key` 字段就是明文，其余字段是记录（**不含**明文，也不含摘要）。省略 `ttl_hours` 与 `expires_at` = 永不过期；省略 `models` = 不限制模型。
+
+### 使用者怎么接
+
+拿到的 `sk-...` 就是标准 OpenAI 风格的密钥，**三种协议都支持**：
+
+```bash
+# OpenAI SDK / 任意 OpenAI 兼容客户端
+export OPENAI_BASE_URL=http://<网关>:7863/v1
+export OPENAI_API_KEY=sk-xxxx        # 临时 SK
+
+# Claude Code / Anthropic SDK（Bearer 与 x-api-key 两种头都认）
+export ANTHROPIC_BASE_URL=http://<网关>:7863
+export ANTHROPIC_AUTH_TOKEN=sk-xxxx
+
+# Codex（config.toml：base_url 指向本网关，env_key 指向环境变量名）
+# [model_providers.wb2api]
+# base_url = "http://<网关>:7863/v1"
+# env_key  = "WB2API_KEY"          # 环境变量 WB2API_KEY=sk-xxxx
+```
+
+> 模型名与管理员用的完全一样（例如 `cn:deepseek-v4-flash`）。Anthropic / Codex 客户端的模型名映射仍走 `anthropic.*` / `codex.*` 配置——映射后落到哪个网关模型，就按哪个模型检查白名单。
+
+### 白名单语法
+
+| 写法 | 含义 |
+|---|---|
+| （空） | 不限制，任何模型都能调 |
+| `cn:deepseek-v4-flash` | 只允许 CN 域的这一个模型 |
+| `deepseek-v4-flash` | 任意域（cn / global）的这个模型 |
+| `cn:deepseek*` | CN 域下所有 `deepseek` 前缀的模型（`*` 只能放末尾） |
+| `*` | 等价于不限制 |
+
+不命中时返回 `403 model_not_allowed`（Anthropic / Responses 端点各自翻译成 `permission_error`），**在选号之前就拒绝**——不占账号在途名额、不计入账号用量。
+
+### 管理与安全
+
+- **立即到期**：把到期时间改成「现在」，下一请求即 401（`this API key has expired...`）。
+- **撤销**：记录保留可审计、可再恢复；撤销优先于过期判断，提示文案区分「已到期」与「已被撤销」。
+- **删除**：彻底移除记录，适合「签错了 / 发错人了」。删除后该密钥视为不存在（`invalid_api_key`）。
+- **只存摘要**：落盘的是 `sha256(明文)` 十六进制，文件和面板响应都不含明文——**丢了只能重签**。
+- **即时生效**：面板动作直接改内存表，网关下一次请求就按新状态判定（无缓存、无 TTL 延迟）。
+- **统计**：请求数 / 总 token / 最近使用时间 / 最近来源 IP 只对 `2xx/3xx` 成功请求累加；请求路径不写磁盘（30s 后台落盘一次，停机时强制 Flush）。
+
+> 本期**不做**配额类限制（QPS / 并发 / 每日 token 上限）。需要「按额度计费」请在这之上另加一层，或改用按号分配。
 
 ## 🔌 API 端点
 
@@ -721,6 +800,8 @@ http://127.0.0.1:7863/panel/
 | `GET /healthz` | 无 | 健康检查：有 healthy 且未占满账号返回 200，否则 503；响应带身份标识（见下） |
 
 > 鉴权规则：仅当 `api_key` 非空才校验密钥；**`api_key` 为空时上述端点直接放行**；`/healthz` 恒无鉴权。`/v1/chat/completions`、`/v1/responses` 与 `/v1/models`、`/status` 走 `Authorization: Bearer <api_key>`；`/v1/messages`、`/v1/messages/count_tokens` 额外接受 Anthropic 原生 `x-api-key: <api_key>`（Anthropic SDK / Claude Code 默认头），两种形态任一命中即放行。
+
+> **临时 SK**（面板「密钥」页签发）同样能过上面这些鉴权点，但只在 `/v1/*` 上有效：`/status` 对临时 SK 恒 403；`/panel/*` 只认管理员密钥。白名单不命中的模型在选号前即 403 `model_not_allowed`（Anthropic / Responses 译为 `permission_error`）。详见[临时 SK](#-临时-sk借给他人用的用户级密钥)。
 
 `/healthz` 响应示例（200 / 503 同结构，仅状态码与计数变化）：
 
@@ -929,6 +1010,8 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 - **内容**：明文 `accessToken` / `refreshToken` + 账号元信息（`account.uid` / `enterpriseId` / `nickname`）
 - **权限**：容器内以 `app` 用户（uid 10001）运行；token 刷新由 `SaveAtomic` 以 `0600` 原子写回（tmp + rename）；`login.sh` 首次落盘遵循登录 umask，建议手动 `chmod 600 auths/*.json`
 - **切勿提交 git**：`.gitignore` 已排除 `auths/`、`data/`、`backups/`、`config.json`、`*.key`、`*.pem`、`*.env`、`docs/` 及除 README 外的全部 `*.md` 工作文档
+
+- **临时 SK**：只存 SHA-256 摘要（`data/apikeys.json`，`0600`，tmp+rename 原子写），明文仅在签发响应出现一次；撤销 / 到期即时生效；临时 SK 无面板权限，也不透出账号池信息
 
 ### 2. 网络暴露与日志敏感度
 

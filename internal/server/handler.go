@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -90,6 +90,10 @@ type Config struct {
 	// CodexModelMap Responses API 显式模型映射（Codex 客户端模型名 → 网关模型名，
 	// 值可带 cn:/global: realm 前缀）。命中优先于 CodexDefaultModel。
 	CodexModelMap map[string]string
+
+	// TempKeys 临时 SK 仓库（面板签发、可在 /v1/* 上使用但不能进后台的密钥）。
+	// nil = 未启用（只认管理员密钥，与旧行为一致；测试与裸用场景不注入）。
+	TempKeys *apikeys.Store
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -201,13 +205,16 @@ func isChatPath(p string) bool {
 	return false
 }
 
+// withAuth 是 OpenAI 系端点（chat/responses/models/status）的鉴权包装：
+// 接受管理员密钥或面板签发的临时 SK，失败按 OpenAI 错误信封返回。
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {
-			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+		r2, res := h.authenticate(r)
+		if res.err != nil {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", authErrorMessage(res.err))
 			return
 		}
-		next(w, r)
+		next(w, r2)
 	}
 }
 
@@ -215,11 +222,12 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 // 或 `x-api-key`（Anthropic SDK 默认头），失败按 Anthropic 错误信封返回。
 func (h *Handler) withAuthAnthropic(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpauth.VerifyBearerOrAPIKey(r, h.loadLive().APIKey) {
-			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+		r2, res := h.authenticate(r)
+		if res.err != nil {
+			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", authErrorMessage(res.err))
 			return
 		}
-		next(w, r)
+		next(w, r2)
 	}
 }
 
@@ -248,6 +256,14 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+	// 临时 SK 不能看账号池（账号 uid/昵称/余额/积分/模型锁）与运维指标：
+	// 这是管理员视图，借出去的使用者只需要调用能力。单列一条拒绝而不是依赖
+	// 面板鉴权——/status 走的是网关同一把密钥，不拦就等于把池子细节透给使用者。
+	if _, isTemp := tempKeyFrom(r); isTemp {
+		writeOpenAIError(w, http.StatusForbidden, "forbidden",
+			"this endpoint is available to the administrator key only")
+		return
+	}
 	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailed()
 	sticky := 0
 	if h.cfg.StickyCount != nil {
@@ -322,9 +338,26 @@ const (
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	list := h.modelList()
+	// 临时 SK 只看见自己白名单里的模型。客户端普遍「先查 /v1/models 再选模型」
+	// （Codex/Claude Code 都这么做），把不可用的过滤掉，避免「列表里能选、调下去
+	// 被 403」的困惑；管理员密钥不过滤（本来就不限模型）。
+	if k, ok := tempKeyFrom(r); ok && len(k.Models) > 0 {
+		kept := make([]map[string]any, 0, len(list))
+		for _, entry := range list {
+			id, _ := entry["id"].(string)
+			if id == "" {
+				continue
+			}
+			if realm, bare := resolveModel(id); k.AllowsModel(realm, bare) {
+				kept = append(kept, entry)
+			}
+		}
+		list = kept
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   h.modelList(),
+		"data":   list,
 	})
 }
 
@@ -581,6 +614,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel := resolveModel(peek.Model)
+
+	// 临时 SK 的模型准入：白名单不命中就 403 终止，不进选号——先占一次账号在途
+	// 名额再被拒纯属浪费，且会让用量账本出现一次无意义的失败尝试。
+	// Anthropic/Responses 桥接会把这里的 OpenAI 错误信封再翻译成各自格式
+	// （403 → permission_error），三种协议口径一致。
+	if !modelAllowed(r, realm, bareModel) {
+		writeOpenAIError(w, http.StatusForbidden, "model_not_allowed",
+			fmt.Sprintf("model %q is not allowed for this API key", peek.Model))
+		return
+	}
+
 	modelRate := ""
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
@@ -599,6 +643,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.clientIP = clientIPForLog(r)
 	}
 	defer st.done()
+	// 临时 SK 用量累加：放在 st.done() 之后声明（defer 后进先出 → 先于 done 执行），
+	// 此时 totalTokens/status 已是最终值；只累加成功请求，失败是上游或请求本身的
+	// 问题，记到密钥账单上没有意义。
+	defer func() {
+		if _, isTemp := tempKeyFrom(r); !isTemp {
+			return
+		}
+		if st.status < 200 || st.status >= 400 {
+			return
+		}
+		h.touchTempKey(r, st.totalTokens, st.clientIP)
+	}()
 
 	tried := map[string]bool{}
 	var lastErr error

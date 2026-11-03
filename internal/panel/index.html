@@ -615,6 +615,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         模型与档位</a></li>
+      <li><a href="#apikeys" data-view="apikeys">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="5.6" cy="10.4" r="2.6"/><path d="M7.5 8.5 13 3M11 3h2v2"/></svg>
+        密钥</a></li>
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
@@ -791,6 +794,36 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <thead><tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>积分倍率</th><th>默认档</th><th>支持的思考档位</th><th>上下文长度</th><th>最大输出</th></tr></thead>
           <tbody id="mdBody"></tbody>
         </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 密钥（临时 SK） -->
+    <section class="view" id="view-apikeys" hidden>
+      <div class="box">
+        <header>
+          <h3>临时密钥 <span class="hint">给不想进后台的使用者：只能调 /v1/*，可设到期、可限模型，随时收回</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="akNote">—</span>
+          <button class="xs" id="btnAkRefresh">刷新</button>
+          <button class="xs primary" id="btnAkNew">签发新密钥</button>
+        </header>
+        <div class="fbar" id="akFilter">
+          <input id="akQ" type="search" placeholder="搜索名称 / 备注 / 前缀" aria-label="搜索密钥">
+          <select id="akStatus" aria-label="按状态筛选">
+            <option value="">全部状态</option>
+            <option value="active">生效中</option>
+            <option value="expired">已到期</option>
+            <option value="revoked">已撤销</option>
+          </select>
+          <span class="grow"></span>
+          <span class="note" id="akCount"></span>
+        </div>
+        <div class="tbl-wrap">
+          <table class="acc zebra ak">
+            <thead><tr><th>名称</th><th>前缀</th><th>状态</th><th>可用模型</th><th>到期</th><th class="num">请求</th><th class="num">Token</th><th>最近使用</th><th>操作</th></tr></thead>
+            <tbody id="akBody"></tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -1274,6 +1307,65 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <button id="btnCopyUrl" hidden>复制链接</button>
       <button id="btnOpenUrl" class="primary" hidden>在浏览器打开</button>
       <button id="btnCloseAdd">关闭</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 签发临时 SK -->
+<div class="veil" id="akVeil">
+  <div class="dlg" style="width:600px">
+    <header><h3>签发临时密钥</h3></header>
+    <div class="body">
+      <div class="grid2">
+        <label class="fld"><span class="lb">名称</span>
+          <input id="akName" placeholder="给谁用（如：张三 / 外包）" autocomplete="off">
+        </label>
+        <label class="fld"><span class="lb">有效期</span>
+          <select id="akTTL">
+            <option value="1">1 小时</option>
+            <option value="24" selected>24 小时</option>
+            <option value="168">7 天</option>
+            <option value="720">30 天</option>
+            <option value="0">永不过期</option>
+            <option value="custom">指定到期时间…</option>
+          </select>
+        </label>
+      </div>
+      <label class="fld" id="akAtWrap" hidden><span class="lb">到期时间</span>
+        <input id="akAt" type="datetime-local">
+        <span class="hint">按服务器本地时间解释；留空 = 永不过期。</span>
+      </label>
+      <label class="fld"><span class="lb">可用模型（留空 = 不限制）</span>
+        <select id="akModels" multiple size="8" style="width:100%"></select>
+        <span class="hint">Ctrl / ⌘ 点击多选。列表来自上游实时目录，只影响这把密钥；支持「域:模型」精确限定。</span>
+      </label>
+      <label class="fld"><span class="lb">备注</span>
+        <input id="akNoteInput" placeholder="可选，例如用途 / 联系方式" autocomplete="off">
+      </label>
+      <div class="state err" id="akErr" hidden></div>
+    </div>
+    <footer>
+      <span class="hint">密钥明文只在创建后显示一次</span>
+      <span class="grow"></span>
+      <button id="btnAkCancel">取消</button>
+      <button class="primary" id="btnAkCreate">签发</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 新密钥明文（一次性） -->
+<div class="veil" id="akPlainVeil">
+  <div class="dlg" style="width:560px">
+    <header><h3>密钥已签发</h3></header>
+    <div class="body">
+      <div class="state ok" style="margin-bottom:10px">请立刻复制并交给使用者——关闭本窗口后无法再次查看（服务端只存摘要）。</div>
+      <div class="url" id="akPlainBox" style="word-break:break-all"></div>
+      <div class="hint" style="margin-top:10px" id="akPlainMeta"></div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnAkCopy">复制密钥</button>
+      <button class="primary" id="btnAkPlainClose">我已保存</button>
     </footer>
   </div>
 </div>

@@ -6,6 +6,9 @@
   "server": {
     "read_timeout": "300s"
   },
+  "apikeys": {
+    "file": ""
+  },
   "panel": {
     "package_detail_limit": 5
   },
