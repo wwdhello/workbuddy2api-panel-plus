@@ -117,13 +117,49 @@ func modelAllowed(r *http.Request, realm, bareModel string) bool {
 	return k.AllowsModel(realm, bareModel)
 }
 
-// touchTempKey 累加临时 SK 的使用统计（请求数 / token 数 / 最近使用时间与来源 IP）。
+// touchTempKey 累加临时 SK 的使用统计与计费（按模型拆分，见 apikeys.Record）。
+//
 // 只改内存，落盘交给 apikeys.Store 的后台 flusher（请求路径上不做磁盘 IO）。
-func (h *Handler) touchTempKey(r *http.Request, tokens int64, ip string) {
+// 金额在这一步按「本次命中的规则」算好后累加：单价日后被改，历史账不跟着变。
+// 没有配 PriceRules 的密钥走同一条路径，只是 BilledCredit 恒为 0——即「只统计、
+// 不计费」，符合「规则可写可不写」的需求。
+func (h *Handler) touchTempKey(r *http.Request, d tempKeyDelta) {
 	if h.cfg.TempKeys == nil {
 		return
 	}
 	if k, ok := tempKeyFrom(r); ok {
-		h.cfg.TempKeys.Touch(k.ID, tokens, ip)
+		d.KeyID = k.ID
+		h.cfg.TempKeys.Record(k.ID, apikeys.Delta{
+			Realm:             d.Realm,
+			Model:             d.Model,
+			PromptTokens:      d.PromptTokens,
+			CompletionTokens:  d.CompletionTokens,
+			TotalTokens:       d.TotalTokens,
+			CacheHitTokens:    d.CacheHitTokens,
+			CacheMissTokens:   d.CacheMissTokens,
+			HasCache:          d.HasCache,
+			UpstreamCredit:    d.UpstreamCredit,
+			HasUpstreamCredit: d.HasUpstreamCredit,
+			IP:                d.IP,
+		})
 	}
+}
+
+// tempKeyDelta 是「一次成功请求」要记到临时 SK 账上的全部信息。
+// 单独定义而不是直接复用 pool/usage 的 delta：那两者各带本包之外的字段语义，
+// 直接复用会让临时 SK 的账目口径随它们漂移（比如 usage 加了个字段就没人知道
+// 该不该计费）。
+type tempKeyDelta struct {
+	KeyID             string
+	Realm             string
+	Model             string
+	PromptTokens      int64
+	CompletionTokens  int64
+	TotalTokens       int64
+	CacheHitTokens    int64
+	CacheMissTokens   int64
+	HasCache          bool
+	UpstreamCredit    float64
+	HasUpstreamCredit bool
+	IP                string
 }

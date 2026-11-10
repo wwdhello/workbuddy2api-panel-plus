@@ -65,11 +65,27 @@ type Key struct {
 	// 或通配前缀 "cn:claude*" / "deepseek*"。
 	Models []string `json:"models,omitempty"`
 
-	// 使用统计（只用于面板展示，不做配额）。
-	LastUsedAt  time.Time `json:"last_used_at,omitempty"`
-	LastIP      string    `json:"last_ip,omitempty"`
-	Requests    int64     `json:"requests"`
-	TotalTokens int64     `json:"total_tokens"`
+	// PriceRules 计费规则（可选）：空 = 不计费，只统计请求数与 Token。
+	// 每条规则按模型匹配（语义与 Models 白名单一致），金额单位由管理员自定。
+	// 改规则不影响已累计的历史金额（金额在每次请求写入时算好，见 billing.go）。
+	PriceRules []PriceRule `json:"price_rules,omitempty"`
+
+	// 使用统计（面板展示 + 计费累计，不做配额）。
+	LastUsedAt       time.Time `json:"last_used_at,omitempty"`
+	LastIP           string    `json:"last_ip,omitempty"`
+	Requests         int64     `json:"requests"`
+	TotalTokens      int64     `json:"total_tokens"`
+	PromptTokens     int64     `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64     `json:"completion_tokens,omitempty"`
+	CacheHitTokens   int64     `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens  int64     `json:"cache_miss_tokens,omitempty"`
+	// BilledCredit 按本密钥 PriceRules 算出的应计金额合计（无规则时恒为 0）。
+	BilledCredit float64 `json:"billed_credit,omitempty"`
+	// UpstreamCredit 上游 usage.credit 实际扣除的额度合计（与 BilledCredit 是两个口径）。
+	UpstreamCredit        float64 `json:"upstream_credit,omitempty"`
+	UpstreamCreditSamples int64   `json:"upstream_credit_samples,omitempty"`
+	// Usage 按模型拆分的用量明细（面板「用量明细」抽屉用）。
+	Usage []ModelUsage `json:"usage,omitempty"`
 }
 
 // Status 返回展示用状态：active / expired / revoked。
@@ -100,20 +116,9 @@ func (k Key) AllowsModel(realm, bareModel string) bool {
 	if len(k.Models) == 0 {
 		return true
 	}
-	full := realm + ":" + bareModel
 	for _, raw := range k.Models {
-		pat := strings.TrimSpace(raw)
-		if pat == "" {
-			continue
-		}
-		if pat == full || pat == bareModel {
+		if modelPatternMatch(raw, realm, bareModel) {
 			return true
-		}
-		if strings.HasSuffix(pat, "*") {
-			head := strings.TrimSuffix(pat, "*")
-			if strings.HasPrefix(full, head) || strings.HasPrefix(bareModel, head) {
-				return true
-			}
 		}
 	}
 	return false
@@ -275,8 +280,14 @@ func (s *Store) Stop() {
 }
 
 // Create 签一把新 SK，返回元数据与**明文**（明文只此一次，不落盘）。
-// ttl <= 0 表示永不过期；models 为 nil/空表示不限制模型。
+// ttl <= 0 表示永不过期；models 为 nil/空表示不限制模型；不带计费规则。
 func (s *Store) Create(name string, ttl time.Duration, models []string, note string) (Key, string, error) {
+	return s.CreateWithRules(name, ttl, models, note, nil)
+}
+
+// CreateWithRules 同 Create，另外带上计费规则（rules 为空 = 不计费）。
+// 规则与密钥同一次落盘写入，避免「先签发成功、再设规则失败」留下半截状态。
+func (s *Store) CreateWithRules(name string, ttl time.Duration, models []string, note string, rules []PriceRule) (Key, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "临时密钥"
@@ -288,13 +299,14 @@ func (s *Store) Create(name string, ttl time.Duration, models []string, note str
 	plain := "sk-" + base64.RawURLEncoding.EncodeToString(buf)
 	now := s.clock()
 	k := Key{
-		ID:        "k_" + randomHex(6),
-		Name:      name,
-		Prefix:    prefixOf(plain),
-		Hash:      Hash(plain),
-		Note:      strings.TrimSpace(note),
-		CreatedAt: now,
-		Models:    normalizeModels(models),
+		ID:         "k_" + randomHex(6),
+		Name:       name,
+		Prefix:     prefixOf(plain),
+		Hash:       Hash(plain),
+		Note:       strings.TrimSpace(note),
+		CreatedAt:  now,
+		Models:     normalizeModels(models),
+		PriceRules: NormalizePriceRules(rules),
 	}
 	if ttl > 0 {
 		k.ExpiresAt = now.Add(ttl)
@@ -477,27 +489,13 @@ func (s *Store) mutate(id string, fn func(k *Key, now time.Time) bool) error {
 	return s.saveLocked()
 }
 
-// Touch 累加使用统计（每个成功进入 chat 的请求调用一次）。
-// 只改内存并置脏，落盘交给后台 flusher——请求路径上不做磁盘 IO。
+// Touch 只累加「请求数 + Token 合计」（不含模型维度、不计费）。
+//
+// 保留它是为了兼容既有调用方与测试；网关主链路已改走 Record（带模型维度与
+// 计费）。内部直接委托 Record，保证「怎么算一次请求」只有一处实现——
+// 两条独立的累加路径迟早会算出不一致的请求数。
 func (s *Store) Touch(id string, tokens int64, ip string) {
-	if id == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	k, ok := s.byID[id]
-	if !ok {
-		return
-	}
-	k.Requests++
-	if tokens > 0 {
-		k.TotalTokens += tokens
-	}
-	k.LastUsedAt = s.clock()
-	if ip != "" {
-		k.LastIP = ip
-	}
-	s.dirty.Store(true)
+	s.Record(id, Delta{Model: "(unknown)", TotalTokens: tokens, IP: ip})
 }
 
 // Hash 返回明文密钥的 SHA-256 十六进制摘要（存储与校验的唯一凭据）。

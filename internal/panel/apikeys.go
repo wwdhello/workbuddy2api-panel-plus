@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,15 +33,19 @@ type apiKeyView struct {
 // 未使用）与原来一致。
 func (v apiKeyView) MarshalJSON() ([]byte, error) {
 	m := map[string]any{
-		"id":           v.ID,
-		"name":         v.Name,
-		"prefix":       v.Prefix,
-		"note":         v.Note,
-		"created_at":   v.CreatedAt,
-		"models":       v.Models,
-		"requests":     v.Requests,
-		"total_tokens": v.TotalTokens,
-		"status":       v.Status,
+		"id":                v.ID,
+		"name":              v.Name,
+		"prefix":            v.Prefix,
+		"note":              v.Note,
+		"created_at":        v.CreatedAt,
+		"models":            v.Models,
+		"price_rules":       v.PriceRules,
+		"requests":          v.Requests,
+		"total_tokens":      v.TotalTokens,
+		"prompt_tokens":     v.PromptTokens,
+		"completion_tokens": v.CompletionTokens,
+		"billed_credit":     v.BilledCredit,
+		"status":            v.Status,
 	}
 	if !v.ExpiresAt.IsZero() {
 		m["expires_at"] = v.ExpiresAt
@@ -53,6 +58,15 @@ func (v apiKeyView) MarshalJSON() ([]byte, error) {
 	}
 	if v.LastIP != "" {
 		m["last_ip"] = v.LastIP
+	}
+	if v.CacheHitTokens > 0 || v.CacheMissTokens > 0 {
+		m["cache_hit_tokens"] = v.CacheHitTokens
+		m["cache_miss_tokens"] = v.CacheMissTokens
+	}
+	// 上游额度只在「观测到过」时透出：全 0 既可能是没观测，也可能是真的 0，
+	// 前端拿到 0 会显示「上游扣了 0」，那是错的。
+	if v.UpstreamCreditSamples > 0 {
+		m["upstream_credit"] = v.UpstreamCredit
 	}
 	return json.Marshal(m)
 }
@@ -86,11 +100,12 @@ func (p *Panel) apiKeyCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name      string   `json:"name"`
-		TTLHours  float64  `json:"ttl_hours"`
-		ExpiresAt string   `json:"expires_at"`
-		Models    []string `json:"models"`
-		Note      string   `json:"note"`
+		Name       string              `json:"name"`
+		TTLHours   float64             `json:"ttl_hours"`
+		ExpiresAt  string              `json:"expires_at"`
+		Models     []string            `json:"models"`
+		Note       string              `json:"note"`
+		PriceRules []apikeys.PriceRule `json:"price_rules"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -108,15 +123,15 @@ func (p *Panel) apiKeyCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	key, plain, err := p.cfg.TempKeys.Create(req.Name, ttl, req.Models, req.Note)
+	key, plain, err := p.cfg.TempKeys.CreateWithRules(req.Name, ttl, req.Models, req.Note, req.PriceRules)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "create api key: "+err.Error())
 		return
 	}
 	// 白名单以「规范化后的结果」为准回填：前端拿到什么就展示什么，
 	// 不会出现「输入了 3 条、实际存了 2 条（去重）」的错位。
-	log.Printf("panel: 签发临时 SK id=%s name=%q models=%v expires=%s",
-		key.ID, key.Name, key.Models, fmtExpiry(key.ExpiresAt))
+	log.Printf("panel: 签发临时 SK id=%s name=%q models=%v expires=%s rules=%s",
+		key.ID, key.Name, key.Models, fmtExpiry(key.ExpiresAt), apikeys.DescribePriceRules(key.PriceRules))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"key":    plain,
@@ -160,11 +175,12 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name      string    `json:"name"`
-		Note      string    `json:"note"`
-		Models    *[]string `json:"models"`
-		ExpiresAt *string   `json:"expires_at"`
-		TTLHours  float64   `json:"ttl_hours"`
+		Name       string               `json:"name"`
+		Note       string               `json:"note"`
+		Models     *[]string            `json:"models"`
+		ExpiresAt  *string              `json:"expires_at"`
+		TTLHours   float64              `json:"ttl_hours"`
+		PriceRules *[]apikeys.PriceRule `json:"price_rules"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -190,6 +206,16 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// price_rules 用指针接收：null/缺省 = 不改规则；[] = 清空（改为不计费）。
+	// 用值类型会把「前端没传这个字段」当成清空，一编辑到期时间就把价目表抹掉。
+	if req.PriceRules != nil {
+		if err := p.cfg.TempKeys.SetPriceRules(id, *req.PriceRules); err != nil {
+			writeKeyErr(w, err)
+			return
+		}
+		log.Printf("panel: 临时 SK 改计费规则 id=%s rules=%s", id,
+			apikeys.DescribePriceRules(apikeys.NormalizePriceRules(*req.PriceRules)))
+	}
 	if strings.TrimSpace(req.Name) != "" || strings.TrimSpace(req.Note) != "" {
 		if err := p.cfg.TempKeys.SetMeta(id, req.Name, req.Note); err != nil {
 			writeKeyErr(w, err)
@@ -201,6 +227,37 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"record": apiKeyView{Key: key, Status: key.Status(time.Now())},
 	})
+}
+
+// apiKeyUsage 单把密钥的按模型用量明细（面板「明细」抽屉）。
+//
+// 明细直接来自 Key.Usage（写入时按模型累加），不是从全局 usage.Recorder 反查：
+//   - 全局记录器的桶是按「小时 × 账号 × 模型」，没有密钥维度，反查不出「这把
+//     密钥用了多少」；
+//   - 临时 SK 的账要能独立于全局用量存活（全局桶 90 天折叠成日桶、更早的直接
+//     丢弃，而密钥账目是给使用者对账用的，不能跟着一起过期）。
+func (p *Panel) apiKeyUsage(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.TempKeys == nil {
+		writeErr(w, http.StatusNotImplemented, "api key management is not enabled")
+		return
+	}
+	id := r.PathValue("id")
+	rows, ok := p.cfg.TempKeys.UsageRows(id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "api key not found")
+		return
+	}
+	// 金额大的排前面：管理员打开明细首先想看「哪个模型在花钱」。
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].BilledCredit != rows[j].BilledCredit {
+			return rows[i].BilledCredit > rows[j].BilledCredit
+		}
+		if rows[i].TotalTokens != rows[j].TotalTokens {
+			return rows[i].TotalTokens > rows[j].TotalTokens
+		}
+		return rows[i].Model < rows[j].Model
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"models": rows})
 }
 
 // apiKeyModels 给「限定模型」多选用的模型清单：直接复用面板 /panel/api/models

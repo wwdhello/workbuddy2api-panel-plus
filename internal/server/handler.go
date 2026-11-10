@@ -643,9 +643,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.clientIP = clientIPForLog(r)
 	}
 	defer st.done()
-	// 临时 SK 用量累加：放在 st.done() 之后声明（defer 后进先出 → 先于 done 执行），
-	// 此时 totalTokens/status 已是最终值；只累加成功请求，失败是上游或请求本身的
-	// 问题，记到密钥账单上没有意义。
+	// 临时 SK 用量累加 + 计费：放在 st.done() 之后声明（defer 后进先出 → 先于
+	// done 执行），此时 tokens/status/credit 都已是最终值。
+	//
+	// 只累加成功请求：失败是上游或请求本身的问题，记到密钥账单上既不该收钱，
+	// 也会把「失败重试」和「真实用量」混成一团。
+	//
+	// 口径说明：这里传的是「本次实际发给上游的裸模型名 + realm」，不是客户端
+	// 原始模型名——临时 SK 的价目表按真正调用的模型折算，客户端写 claude-x
+	// 而网关映射到 glm-5.2 时，账单记在 glm-5.2 名下（那才是成本发生的地方）。
 	defer func() {
 		if _, isTemp := tempKeyFrom(r); !isTemp {
 			return
@@ -653,7 +659,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.status < 200 || st.status >= 400 {
 			return
 		}
-		h.touchTempKey(r, st.totalTokens, st.clientIP)
+		h.touchTempKey(r, tempKeyDelta{
+			Realm:             realm,
+			Model:             bareModel,
+			PromptTokens:      st.promptTokens,
+			CompletionTokens:  st.completionTokens,
+			TotalTokens:       st.totalTokens,
+			CacheHitTokens:    st.cacheHit,
+			CacheMissTokens:   st.cacheMiss,
+			HasCache:          st.hasCache,
+			UpstreamCredit:    st.credit,
+			HasUpstreamCredit: st.hasCredit,
+			IP:                st.clientIP,
+		})
 	}()
 
 	tried := map[string]bool{}

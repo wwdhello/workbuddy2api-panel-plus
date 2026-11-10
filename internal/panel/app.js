@@ -20,6 +20,7 @@ let akFilter = { q: '', status: '' };
 let akEditingId = '';          // 非空 = 弹窗处于「编辑」模式
 let akModelCache = null;       // /panel/api/apikeys/models 的模型清单（建/编辑弹窗共用）
 let akPlainKey = '';           // 最近一次签发的明文（仅本页内存，刷新即失）
+let akRulesInit = '[]';        // 弹窗打开时的计费规则快照（JSON），用来判断「改没改过」
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
 
 const $ = id => document.getElementById(id);
@@ -3083,14 +3084,14 @@ const AK_STATUS = {
 async function loadApiKeys() {
   const tb = $('akBody');
   if (!tb) return;
-  if (!tb.children.length) tb.innerHTML = '<tr><td colspan="9"><div class="empty">读取中…</div></td></tr>';
+  if (!tb.children.length) tb.innerHTML = '<tr><td colspan="10"><div class="empty">读取中…</div></td></tr>';
   try {
     const d = await api('apikeys');
     akAll = d.keys || [];
     renderApiKeys();
   } catch (e) {
     akAll = [];
-    tb.innerHTML = '<tr><td colspan="9"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="10"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('akNote').textContent = '读取失败';
     $('akCount').textContent = '';
   }
@@ -3134,6 +3135,7 @@ function akModelsCell(k) {
 // akActionsCell 操作按钮：按状态给不同动作（撤销/删除互斥语义不同，不能只给一个）。
 function akActionsCell(k) {
   const b = [];
+  b.push('<button class="xs ghost" data-ak="usage" data-id="' + esc(k.id) + '">明细</button>');
   b.push('<button class="xs ghost" data-ak="edit" data-id="' + esc(k.id) + '">编辑</button>');
   if (k.status === 'active') {
     b.push('<button class="xs ghost" data-ak="expire" data-id="' + esc(k.id) + '">立即到期</button>');
@@ -3150,7 +3152,7 @@ function renderApiKeys() {
   if (!tb) return;
   const list = akAll.filter(akMatch);
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="9"><div class="empty">' + (akAll.length ? '没有符合筛选条件的密钥' : '还没有临时密钥，点右上角「签发新密钥」') + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="10"><div class="empty">' + (akAll.length ? '没有符合筛选条件的密钥' : '还没有临时密钥，点右上角「签发新密钥」') + '</div></td></tr>';
   } else {
     tb.innerHTML = list.map(k => {
       const st = AK_STATUS[k.status] || { cls: 'mute', text: k.status };
@@ -3163,6 +3165,7 @@ function renderApiKeys() {
         '<td>' + akExpiryCell(k) + '</td>' +
         '<td class="num">' + (k.requests || 0) + '</td>' +
         '<td class="num">' + (k.total_tokens ? fmtTok(k.total_tokens) : '—') + '</td>' +
+        '<td class="num">' + akMoneyCell(k) + '</td>' +
         '<td>' + esc(ago(k.last_used_at)) + (k.last_ip ? '<div class="id">' + esc(k.last_ip) + '</div>' : '') + '</td>' +
         '<td style="white-space:nowrap">' + akActionsCell(k) + '</td>' +
         '</tr>';
@@ -3181,6 +3184,7 @@ if (akBody) {
     if (!btn) return;
     const id = btn.dataset.id, act = btn.dataset.ak;
     if (act === 'edit') { openAkDialog(id); return; }
+    if (act === 'usage') { openAkUsage(id); return; }
     if (act === 'delete' && !confirm('删除会把这把密钥的记录彻底移除（不留痕）。若只是想停用，请用「撤销」或「立即到期」。确认删除？')) return;
     if (act === 'revoke' && !confirm('撤销后使用者立刻无法调用（记录保留，可再恢复）。确认撤销？')) return;
     if (act === 'expire' && !confirm('立即到期：使用者立刻无法调用，且到期时间会改为现在。确认？')) return;
@@ -3245,9 +3249,157 @@ function akSetSelectedModels(models) {
   return matched;
 }
 
+/* ── 计费规则编辑（签发 / 编辑弹窗共用）──────────────────────────────
+   诉求：「临时 SK 里发放的模型可以写计费规则，也可以不写」。
+     - 不写（表为空）= 只统计请求数/Token，金额恒为 0；
+     - 写了 = 按规则算钱，金额在服务端**每次请求写入时**累加（见 internal/apikeys/billing.go），
+       所以日后改价不会把历史账一起改掉。
+   规则用 DOM 行而不是 JS 数组维护：输入框就是唯一数据源，不存在「模型对象与
+   界面不同步」这类问题，且输入过程中不会因为重渲染丢焦点。 */
+
+// akRuleRow 造一行规则输入。值都从 PriceRule 的 JSON 字段名对齐（prompt_per_1m 等），
+// 提交时直接读 input 的值组装，不做中间态。
+function akRuleRow(r) {
+  r = r || {};
+  const tr = document.createElement('tr');
+  const num = v => (v === 0 || v ? String(v) : '');
+  // 缓存列用显式 null 判断：null = 没配（命中按输入价），0 = 免费，两者记账不同。
+  const hit = r.cache_hit_per_1m == null ? '' : String(r.cache_hit_per_1m);
+  tr.innerHTML =
+    '<td><input class="rk-model" placeholder="留空 = 兜底" autocomplete="off"></td>' +
+    '<td class="num"><input class="rk-p" type="number" min="0" step="any" inputmode="decimal" placeholder="0"></td>' +
+    '<td class="num"><input class="rk-c" type="number" min="0" step="any" inputmode="decimal" placeholder="0"></td>' +
+    '<td class="num"><input class="rk-h" type="number" min="0" step="any" inputmode="decimal" placeholder="同输入"></td>' +
+    '<td class="num"><input class="rk-r" type="number" min="0" step="any" inputmode="decimal" placeholder="0"></td>' +
+    '<td><button type="button" class="xs ghost rm" title="删除这条规则">×</button></td>';
+  tr.querySelector('.rk-model').value = r.model || '';
+  tr.querySelector('.rk-p').value = num(r.prompt_per_1m);
+  tr.querySelector('.rk-c').value = num(r.completion_per_1m);
+  tr.querySelector('.rk-h').value = hit;
+  tr.querySelector('.rk-r').value = num(r.per_request);
+  tr.querySelector('.rm').onclick = () => { tr.remove(); akRulesSync(); };
+  return tr;
+}
+
+// akRulesSync 空表时显示「未定价」提示（否则一片空白会让人以为控件坏了）。
+function akRulesSync() {
+  const body = $('akRulesBody');
+  const empty = $('akRulesEmpty');
+  if (!body || !empty) return;
+  empty.hidden = body.children.length > 0;
+}
+
+// akSetRules 用规则数组重填编辑器（编辑弹窗打开时调用）。
+function akSetRules(rules) {
+  const body = $('akRulesBody');
+  if (!body) return;
+  body.innerHTML = '';
+  (rules || []).forEach(r => body.appendChild(akRuleRow(r)));
+  akRulesSync();
+  akRulesInit = JSON.stringify(akCollectRules());
+}
+
+// akCollectRules 读编辑器 → PriceRule[]。整行全空 = 忽略（用户点了「添加」又没填）；
+// 数值非法（负数 / 非数字）视为 0——服务端也会归一化，这里只是少一次往返。
+function akCollectRules() {
+  const body = $('akRulesBody');
+  if (!body) return [];
+  const val = el => {
+    const s = String(el.value || '').trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const out = [];
+  Array.from(body.children).forEach(tr => {
+    const model = tr.querySelector('.rk-model').value.trim();
+    const p = val(tr.querySelector('.rk-p'));
+    const c = val(tr.querySelector('.rk-c'));
+    const h = val(tr.querySelector('.rk-h'));
+    const rq = val(tr.querySelector('.rk-r'));
+    const allEmpty = p === null && c === null && h === null && rq === null;
+    if (allEmpty && !model) return;             // 整行空白：没填就是没填
+    const rule = { model, prompt_per_1m: p || 0, completion_per_1m: c || 0, per_request: rq || 0 };
+    if (h !== null) rule.cache_hit_per_1m = h;   // 空 = 不传 = 命中按输入价
+    out.push(rule);
+  });
+  return out;
+}
+
+// akRulesSummary 表格里「金额」列的补充：有几条规则、覆盖哪些模型。
+function akRulesSummary(k) {
+  const rs = k.price_rules || [];
+  if (!rs.length) return '';
+  const names = rs.map(r => r.model || '兜底').slice(0, 2).join(', ');
+  const more = rs.length > 2 ? ' +' + (rs.length - 2) : '';
+  return '<div class="id" title="' + esc(rs.map(r => r.model || '兜底').join(', ')) + '">' + esc(names + more) + '</div>';
+}
+
+// akMoneyCell 「金额」列：没配规则时显示 —（而不是 0，0 会被读成「用了但没收钱」）。
+// 上游实扣与自定价是两个口径，只在观测到时并列显示，避免被当成同一个数。
+function akMoneyCell(k) {
+  const hasRules = (k.price_rules || []).length > 0;
+  if (!hasRules) return '<span class="tag mute">不计费</span>';
+  const billed = Number(k.billed_credit || 0);
+  const up = k.upstream_credit;
+  const upBit = (up == null) ? '' : '<div class="id">上游 ' + esc(fmtCredit(up)) + '</div>';
+  return '<div class="n">' + esc(fmtCredit(billed)) + '</div>' + upBit + akRulesSummary(k);
+}
+
+// openAkUsage 打开「按模型用量明细」弹层（服务端 GET /panel/api/apikeys/{id}/usage）。
+async function openAkUsage(id) {
+  const k = akAll.find(x => x.id === id) || {};
+  $('akUsageWho').textContent = (k.name || k.prefix || '') + (k.name && k.prefix ? ' · ' + k.prefix : '');
+  $('akUsageBody').innerHTML = '<tr><td colspan="7"><div class="empty">读取中…</div></td></tr>';
+  $('akUsageNote').textContent = '';
+  $('akUsageVeil').classList.add('on');
+  try {
+    const d = await api('apikeys/' + encodeURIComponent(id) + '/usage');
+    renderAkUsage(d.models || [], k);
+  } catch (e) {
+    $('akUsageBody').innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+  }
+}
+
+// renderAkUsage 明细表。缓存率 = 命中 / (命中 + 未命中)，只在上游报过缓存时算，
+// 否则显示 —（拿 0 充数会让人以为「缓存全废」）。
+function renderAkUsage(rows, k) {
+  const tb = $('akUsageBody');
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="7"><div class="empty">这把密钥还没有成功请求</div></td></tr>';
+    return;
+  }
+  const total = rows.reduce((a, r) => a + Number(r.billed_credit || 0), 0);
+  tb.innerHTML = rows.map(r => {
+    const hit = Number(r.cache_hit_tokens || 0), miss = Number(r.cache_miss_tokens || 0);
+    const denom = hit + miss;
+    const rate = denom ? (hit / denom * 100).toFixed(1) + '%' : '—';
+    return '<tr>' +
+      '<td><code>' + esc(r.model || '—') + '</code></td>' +
+      '<td class="num">' + Number(r.requests || 0) + '</td>' +
+      '<td class="num">' + (r.prompt_tokens ? fmtTok(r.prompt_tokens) : '—') + '</td>' +
+      '<td class="num">' + (r.completion_tokens ? fmtTok(r.completion_tokens) : '—') + '</td>' +
+      '<td class="num">' + (hit ? fmtTok(hit) : '—') + '</td>' +
+      '<td class="num">' + rate + '</td>' +
+      '<td class="num">' + (r.billed ? esc(fmtCredit(r.billed_credit)) : '<span class="tag mute">不计费</span>') + '</td>' +
+      '</tr>';
+  }).join('');
+  // 合计只统计「有规则覆盖」的部分：把没定价的模型算进合计会得出一个假总额。
+  const billed = rows.some(r => r.billed);
+  $('akUsageNote').textContent = billed
+    ? '合计算费 ' + fmtCredit(total) + (rows.some(r => !r.billed) ? '（不含未定价的模型）' : '')
+    : '未配置计费规则：只统计用量，金额恒为 0。';
+}
+
+if ($('btnAkUsageClose')) $('btnAkUsageClose').onclick = () => $('akUsageVeil').classList.remove('on');
+if ($('btnAkAddRule')) $('btnAkAddRule').onclick = () => { $('akRulesBody').appendChild(akRuleRow({})); akRulesSync(); };
+
 // openAkDialog 打开签发/编辑弹窗。id 非空 = 编辑（此时不显示明文，也不需要）。
 function openAkDialog(id) {
   akEditingId = id || '';
+  const h3 = $('akVeil') && $('akVeil').querySelector('header h3');
+  if (h3) h3.textContent = akEditingId ? '编辑临时密钥' : '签发临时密钥';
+  $('btnAkCreate').textContent = akEditingId ? '保存' : '签发';
   $('akErr').hidden = true;
   if (akEditingId) {
     const k = akAll.find(x => x.id === akEditingId);
@@ -3257,12 +3409,14 @@ function openAkDialog(id) {
     $('akAtWrap').hidden = false;
     const at = k ? parseAPITime(k.expires_at) : 0;
     $('akAt').value = at ? toLocalInputValue(at) : '';
+    akSetRules(k ? (k.price_rules || []) : []);
   } else {
     $('akName').value = '';
     $('akNoteInput').value = '';
     $('akTTL').value = '24';
     $('akAtWrap').hidden = true;
     $('akAt').value = '';
+    akSetRules([]);
   }
   $('akVeil').classList.add('on');
   ensureAkModels().then(() => akSetSelectedModels(akEditingId ? ((akAll.find(x => x.id === akEditingId) || {}).models || []) : []));
@@ -3286,6 +3440,11 @@ async function submitAkDialog() {
     note: $('akNoteInput').value.trim(),
     models,
   };
+  const rules = akCollectRules();
+  // price_rules 只在「用户真的改过」时才提交：编辑弹窗若因老版本后端没返回
+  // price_rules 而渲染成空表，无条件提交就会把既有价目表静默清空。
+  // 服务端语义是「缺省 = 不改」，不传恰恰是最安全的。
+  if (!akEditingId || JSON.stringify(rules) !== akRulesInit) body.price_rules = rules;
   if (ttlRaw === 'custom') {
     // 空 = 永不过期（update 侧把空串当作「改为永不过期」）。
     body.expires_at = $('akAt').value || '';
@@ -3331,6 +3490,9 @@ function showAkPlain(plain, rec) {
   else bits.push('到期：永不过期');
   if (rec && (rec.models || []).length) bits.push('可用模型：' + rec.models.join(', '));
   else bits.push('可用模型：不限制');
+  // 价目表在刷新后可在列表「金额」列查看，这里只说明「有没有定价」。
+  const nRules = rec && (rec.price_rules || []).length;
+  bits.push(nRules ? '计费：' + nRules + ' 条规则' : '计费：未配置（只统计不收费）');
   $('akPlainMeta').textContent = bits.join(' · ');
   $('akPlainVeil').classList.add('on');
 }

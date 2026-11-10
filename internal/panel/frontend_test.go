@@ -1208,3 +1208,166 @@ process.stdout.write(JSON.stringify({
 			strings.TrimSpace(string(out)), want)
 	}
 }
+
+// TestAppJSAkRuleEditor 临时 SK 计费规则编辑器的取值与展示口径。
+//
+// 重点在两个「看不出错」的地方：
+//  1. 整行空白（点了「添加规则」没填）不能变成一条 0 元的规则发到后端；
+//  2. 缓存列留空（不传 cache_hit_per_1m）与填 0（缓存免费）是两种账，不能混。
+func TestAppJSAkRuleEditor(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; ak rule editor test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function akRuleRow');
+const end = src.indexOf('// openAkDialog');
+if (start < 0 || end < 0 || end < start) throw new Error('ak rule editor region not found');
+// 只取纯函数部分（akRuleRow / akRulesSync / akSetRules / akCollectRules /
+// akRulesSummary / akMoneyCell）；DOM 相关的 trace 用堆代替。
+const region = src.slice(start, end);
+const rows = [];
+const bodyStub = { children: rows, innerHTML: '' };
+const emptyStub = { hidden: true };
+const ctx = {
+  esc: s => String(s == null ? '' : s),
+  fmtCredit: v => String(v == null ? 0 : v),
+  $: id => (id === 'akRulesBody' ? bodyStub : id === 'akRulesEmpty' ? emptyStub : null),
+  document: { createElement: () => ({ innerHTML: '', children: [], querySelector: () => ({ value: '' }) }) },
+  JSON, Number, String, Array, Object, Boolean, isNaN,
+};
+vm.createContext(ctx);
+vm.runInContext(region + '\n' + 'this.akCollectRules = akCollectRules; this.akMoneyCell = akMoneyCell;' +
+  'this.akRulesSummary = akRulesSummary; this.akRulesSync = akRulesSync;', ctx);
+
+// 构造一个仿 tr：akCollectRules 只需 children + querySelector(类名).value。
+const mkRow = v => ({
+  querySelector: sel => ({ value: v[{'.rk-model':'m','.rk-p':'p','.rk-c':'c','.rk-h':'h','.rk-r':'r'}[sel]] ?? '' }),
+});
+rows.length = 0;
+rows.push(mkRow({ m: 'cn:glm-5.2', p: '3', c: '15' }));
+rows.push(mkRow({ m: '', p: '', c: '', h: '', r: '' }));   // 整行空白 → 必须被丢弃
+rows.push(mkRow({ m: 'deepseek*', p: '1', h: '0', r: '0.02' })); // 缓存显式 0
+rows.push(mkRow({ m: '', p: '-5', c: 'x' }));                 // 负数 / 非数 → 0
+
+const rules = ctx.akCollectRules();
+// 「未定价」提示：清空所有行之后必须显示（否则一片空白会被当成控件坏了）。
+rows.length = 0;
+ctx.akRulesSync();
+const out = {
+  count: rules.length,
+  first: JSON.stringify(rules[0]),
+  hasHit0: rules[1] && rules[1].cache_hit_per_1m === 0,
+  noHitKey: rules[0] && !('cache_hit_per_1m' in rules[0]),
+  clamped: JSON.stringify(rules[2]),
+  emptyShown: emptyStub.hidden === false,
+  money: ctx.akMoneyCell({ price_rules: [], billed_credit: 0 }),
+  moneyNone: ctx.akMoneyCell({}),
+  moneyWith: ctx.akMoneyCell({ price_rules: [{ model: 'cn:a' }], billed_credit: 12.5, upstream_credit: 3 }),
+  summary: ctx.akRulesSummary({ price_rules: [{ model: '' }, { model: 'cn:a' }, { model: 'cn:b' }] }),
+};
+process.stdout.write(JSON.stringify(out));`
+
+	f, err := os.CreateTemp(t.TempDir(), "akrule-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ak rule editor node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Count      int    `json:"count"`
+		First      string `json:"first"`
+		HasHit0    bool   `json:"hasHit0"`
+		NoHitKey   bool   `json:"noHitKey"`
+		Clamped    string `json:"clamped"`
+		EmptyShown bool   `json:"emptyShown"`
+		Money      string `json:"money"`
+		MoneyNone  string `json:"moneyNone"`
+		MoneyWith  string `json:"moneyWith"`
+		Summary    string `json:"summary"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode node output: %v\n%s", err, out)
+	}
+	if got.Count != 3 {
+		t.Fatalf("rules = %s, want 3 (整行空白必须被丢弃)", out)
+	}
+	if got.First != `{"model":"cn:glm-5.2","prompt_per_1m":3,"completion_per_1m":15,"per_request":0}` {
+		t.Fatalf("first rule = %s", got.First)
+	}
+	if !got.NoHitKey {
+		t.Fatal("缓存列留空时不得出现 cache_hit_per_1m 字段（否则“没配”会被读成“免费”）")
+	}
+	if !got.HasHit0 {
+		t.Fatal("缓存列填 0 必须传 cache_hit_per_1m=0")
+	}
+	if got.Clamped != `{"model":"","prompt_per_1m":0,"completion_per_1m":0,"per_request":0}` {
+		t.Fatalf("负数/非数应归 0，got %s", got.Clamped)
+	}
+	if !got.EmptyShown {
+		t.Fatal("规则表为空时必须显示「未定价」提示")
+	}
+	if !strings.Contains(got.Money, "不计费") || !strings.Contains(got.MoneyNone, "不计费") {
+		t.Fatalf("无规则应显示「不计费」， got %s / %s", got.Money, got.MoneyNone)
+	}
+	if !strings.Contains(got.MoneyWith, "12.5") || !strings.Contains(got.MoneyWith, "上游 3") {
+		t.Fatalf("有规则时应显示金额与上游实扣， got %s", got.MoneyWith)
+	}
+	if !strings.Contains(got.Summary, "兜底") || !strings.Contains(got.Summary, "+1") {
+		t.Fatalf("规则摘要应含兜底与折叠计数， got %s", got.Summary)
+	}
+}
+
+// TestIndexAKTableColumnCount 密钥表的表头列数与 app.js 里的 colspan 必须一致。
+//
+// 为什么单拉一个用例：新增一列（金额）时忘了改 colspan，
+// 空态/错误态那行就会只占一半宽度，而正常数据下完全看不出来。
+func TestIndexAKTableColumnCount(t *testing.T) {
+	htmlBytes, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlBytes)
+	i := strings.Index(html, `id="akBody"`)
+	if i < 0 {
+		t.Fatal(`index.html missing id="akBody"`)
+	}
+	theadStart := strings.LastIndex(html[:i], "<thead>")
+	theadEnd := strings.Index(html[theadStart:], "</thead>")
+	if theadStart < 0 || theadEnd < 0 {
+		t.Fatal("ak table missing thead")
+	}
+	thead := html[theadStart : theadStart+theadEnd]
+	// 注意用 <th 后跟空白/尖括号的边界匹配：<thead> 本身也以 "<th" 开头，
+	// 直接 strings.Count(thead, "<th") 会把表头标签自己算成一列。
+	want := len(regexp.MustCompile(`<th[\s>]`).FindAllString(thead, -1))
+	if want < 2 {
+		t.Fatalf("suspicious column count %d", want)
+	}
+
+	jsBytes, err := os.ReadFile("app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsBytes)
+	// 只看密钥相关函数里的 colspan：账号池那张表是另一个列数。
+	region := js
+	if s := strings.Index(js, "async function loadApiKeys"); s >= 0 {
+		if e := strings.Index(js[s:], "/* 表格事件委托"); e > 0 {
+			region = js[s : s+e]
+		}
+	}
+	for _, m := range regexp.MustCompile(`colspan="(\d+)"`).FindAllStringSubmatch(region, -1) {
+		if m[1] != strconv.Itoa(want) {
+			t.Fatalf("app.js 密钥表 colspan=%s 与 index.html 表头 %d 列不一致", m[1], want)
+		}
+	}
+}

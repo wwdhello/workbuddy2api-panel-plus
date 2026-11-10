@@ -241,3 +241,137 @@ func TestAPIKeysCreateWithoutExpiry(t *testing.T) {
 		t.Fatalf("update with empty body: code=%d want 200 body=%s", rec.Code, rec.Body)
 	}
 }
+
+// TestAPIKeysPriceRules 计费规则的面板契约：签发时带上、列表透出、
+// update 的「缺省 = 不改 / [] = 清空」语义。
+//
+// update 的边界是重点：若用值类型接收 price_rules，前端只改到期时间
+// 就会把整张价目表静默抹掉，而这种事只会在「下个月对账」时被发现。
+func TestAPIKeysPriceRules(t *testing.T) {
+	store, err := apikeys.New("")
+	if err != nil {
+		t.Fatalf("apikeys.New: %v", err)
+	}
+	p := New(Config{Version: "test", APIKey: "test-key", TempKeys: store})
+
+	rec := doPanel(t, p, "POST", "/panel/api/apikeys",
+		`{"name":"审计","price_rules":[`+
+			`{"model":"cn:glm-5.2","prompt_per_1m":3,"completion_per_1m":15},`+
+			`{"model":"","per_request":0.01}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var created struct {
+		Key    string          `json:"key"`
+		Record json.RawMessage `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	key := decodeKey(t, created.Record)
+	if len(key.PriceRules) != 2 || key.PriceRules[0].Model != "cn:glm-5.2" {
+		t.Fatalf("price rules after create = %+v", key.PriceRules)
+	}
+
+	// 列表必须透出规则（前端「金额」列依赖它判断是否计费）。
+	rec = doPanel(t, p, "GET", "/panel/api/apikeys", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var listBody struct {
+		Keys []struct {
+			ID           string              `json:"id"`
+			PriceRules   []apikeys.PriceRule `json:"price_rules"`
+			BilledCredit float64             `json:"billed_credit"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(listBody.Keys) != 1 || len(listBody.Keys[0].PriceRules) != 2 {
+		t.Fatalf("list price rules = %+v", listBody.Keys)
+	}
+
+	// update 不带 price_rules → 不改。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update", `{"expires_at":""}`); rec.Code != http.StatusOK {
+		t.Fatalf("update: code=%d body=%s", rec.Code, rec.Body)
+	}
+	after, _ := store.Get(key.ID)
+	if len(after.PriceRules) != 2 {
+		t.Fatalf("omitted price_rules must not clear them, got %+v", after.PriceRules)
+	}
+
+	// 显式 price_rules:[] → 清空（改为不计费）。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update", `{"price_rules":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear rules: code=%d body=%s", rec.Code, rec.Body)
+	}
+	after, _ = store.Get(key.ID)
+	if len(after.PriceRules) != 0 {
+		t.Fatalf("empty array must clear rules, got %+v", after.PriceRules)
+	}
+
+	// 负价在面板侧就被归零（不报错：输入手误不该让整次保存失败）。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update",
+		`{"price_rules":[{"model":"x","prompt_per_1m":-5}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("negative price: code=%d body=%s", rec.Code, rec.Body)
+	}
+	after, _ = store.Get(key.ID)
+	if len(after.PriceRules) != 1 || after.PriceRules[0].PromptPer1M != 0 {
+		t.Fatalf("negative price must clamp to 0, got %+v", after.PriceRules)
+	}
+}
+
+// TestAPIKeyUsageEndpoint 用量明细端点：正常返回按金额倒序的行，
+// 未知 id → 404，未开功能 → 501。
+func TestAPIKeyUsageEndpoint(t *testing.T) {
+	store, err := apikeys.New("")
+	if err != nil {
+		t.Fatalf("apikeys.New: %v", err)
+	}
+	p := New(Config{Version: "test", APIKey: "test-key", TempKeys: store})
+
+	rec := doPanel(t, p, "POST", "/panel/api/apikeys", `{"name":"u","price_rules":[{"model":"","per_request":1}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var created struct {
+		Record json.RawMessage `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	key := decodeKey(t, created.Record)
+
+	// 造两条用量：cn:a 金额更高，应排在前面。
+	store.Record(key.ID, apikeys.Delta{Realm: "cn", Model: "a", PromptTokens: 10, TotalTokens: 10})
+	store.Record(key.ID, apikeys.Delta{Realm: "cn", Model: "b", PromptTokens: 10, TotalTokens: 10})
+	store.Record(key.ID, apikeys.Delta{Realm: "cn", Model: "b", PromptTokens: 10, TotalTokens: 10})
+
+	rec = doPanel(t, p, "GET", "/panel/api/apikeys/"+key.ID+"/usage", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("usage: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Models []apikeys.ModelUsage `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode usage: %v", err)
+	}
+	if len(body.Models) != 2 {
+		t.Fatalf("usage rows = %+v", body.Models)
+	}
+	if body.Models[0].Model != "cn:b" || body.Models[0].Requests != 2 {
+		t.Fatalf("higher spend should sort first, got %+v", body.Models)
+	}
+	if body.Models[0].BilledCredit <= body.Models[1].BilledCredit {
+		t.Fatalf("sort by billed credit failed: %+v", body.Models)
+	}
+
+	if rec := doPanel(t, p, "GET", "/panel/api/apikeys/k_nope/usage", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown id: code=%d want 404", rec.Code)
+	}
+	bare := New(Config{Version: "test", APIKey: "test-key"})
+	if rec := doPanel(t, bare, "GET", "/panel/api/apikeys/k_x/usage", ""); rec.Code != http.StatusNotImplemented {
+		t.Fatalf("no store: code=%d want 501", rec.Code)
+	}
+}

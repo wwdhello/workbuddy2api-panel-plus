@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,6 +43,16 @@ func issueTempKey(t *testing.T, s *apikeys.Store, models ...string) (apikeys.Key
 
 // tempKeyTestHandler 组装一个「管理员密钥 + 临时 SK 仓库 + 单 CN 号」的 handler。
 // cfg 由调用方补齐 Anthropic/Codex 映射等协议相关字段。
+// issueTempKeyWithRules 同 issueTempKey，但带上计费规则（空 = 不计费）。
+func issueTempKeyWithRules(t *testing.T, s *apikeys.Store, rules []apikeys.PriceRule, models ...string) (apikeys.Key, string) {
+	t.Helper()
+	k, plain, err := s.CreateWithRules("计费测试", 0, models, "", rules)
+	if err != nil {
+		t.Fatalf("CreateWithRules: %v", err)
+	}
+	return k, plain
+}
+
 func tempKeyTestHandler(t *testing.T, store *apikeys.Store, up *upstream.Client, cfg Config) *Handler {
 	t.Helper()
 	cfg.Pool = testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
@@ -133,6 +144,134 @@ func TestTempKeyAuthAllowsChat(t *testing.T) {
 	}
 	if got.LastUsedAt.IsZero() {
 		t.Error("LastUsedAt should be set after a successful request")
+	}
+	// 计费分行的口径：记在「实际上游模型 + realm」下。
+	if len(got.Usage) != 1 {
+		t.Fatalf("Usage rows = %+v, want exactly one", got.Usage)
+	}
+	if got.Usage[0].Model != "cn:glm-5.2" {
+		t.Errorf("usage row model = %q, want cn:glm-5.2", got.Usage[0].Model)
+	}
+	if got.Usage[0].Requests != 1 || got.Usage[0].TotalTokens != 2 {
+		t.Errorf("usage row = %+v, want 1 request / 2 tokens", got.Usage[0])
+	}
+	// 未配规则 → 不计费（金额 0、行不标 billed）。
+	if got.BilledCredit != 0 || got.Usage[0].Billed {
+		t.Errorf("unpriced key must not be billed: credit=%v billed=%v", got.BilledCredit, got.Usage[0].Billed)
+	}
+}
+
+// TestTempKeyChatBillingByModel 端到端核对「按模型计费」：
+// 命中规则的模型按单价累加金额，未命中的只计用量（金额 0）。
+// 跑在真实 handler 链路上（而不是直接调 store.Record），是为了防止
+// 「统计在链路里没接上」这类 bug：单元测试全绿、生产上金额恒为 0。
+func TestTempKeyChatBillingByModel(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	// sseOK 的 usage：prompt=1 completion=1 total=2。
+	// 单价按 1M 计：输入 2000000 / 1M、输出 1000000 / 1M、每请求 0.5
+	k, plain := issueTempKeyWithRules(t, store, []apikeys.PriceRule{{
+		Model: "cn:glm-5.2", PromptPer1M: 2_000_000, CompletionPer1M: 1_000_000, PerRequest: 0.5,
+	}})
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	post := func(model string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post("glm-5.2"); rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	got, _ := store.Get(k.ID)
+	// 1 token 输入 × 2.0 + 1 token 输出 × 1.0 + 每请求 0.5 = 3.5
+	if want := 3.5; math.Abs(got.BilledCredit-want) > 1e-9 {
+		t.Fatalf("BilledCredit = %v, want %v", got.BilledCredit, want)
+	}
+	if len(got.Usage) != 1 || !got.Usage[0].Billed {
+		t.Fatalf("usage rows = %+v, want one billed row", got.Usage)
+	}
+	if math.Abs(got.Usage[0].BilledCredit-got.BilledCredit) > 1e-9 {
+		t.Fatalf("row credit %v != key credit %v", got.Usage[0].BilledCredit, got.BilledCredit)
+	}
+
+	// 同一把密钥请一个没配单价的模型：计用量、不计费。
+	if rec := post("deepseek-v4.1-flash"); rec.Code != http.StatusOK {
+		t.Fatalf("second call code=%d body=%s", rec.Code, rec.Body)
+	}
+	got2, _ := store.Get(k.ID)
+	if want := 3.5; math.Abs(got2.BilledCredit-want) > 1e-9 {
+		t.Fatalf("unpriced model must not add credit: %v, want %v", got2.BilledCredit, want)
+	}
+	if got2.Requests != 2 {
+		t.Fatalf("both requests must be counted, got %d", got2.Requests)
+	}
+	var sawUnpriced bool
+	for _, row := range got2.Usage {
+		if row.Model == "cn:deepseek-v4.1-flash" {
+			sawUnpriced = true
+			if row.Billed || row.BilledCredit != 0 {
+				t.Fatalf("unpriced row should not be billed: %+v", row)
+			}
+		}
+	}
+	if !sawUnpriced {
+		t.Fatalf("missing usage row for the unpriced model: %+v", got2.Usage)
+	}
+}
+
+// TestTempKeyChatBillingFallbackRule 兜底规则（Model 为空）只在没命中具体规则时生效。
+// 这是最容易写反的一段：兜底规则若优先，所有模型都会按兜底价结算。
+func TestTempKeyChatBillingFallbackRule(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	k, plain := issueTempKeyWithRules(t, store, []apikeys.PriceRule{
+		{Model: "", PromptPer1M: 1_000_000},           // 兜底：每 1M 输入 1.0
+		{Model: "cn:glm-5.2", PromptPer1M: 3_000_000}, // 具体：每 1M 输入 3.0
+	})
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+plain)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	got, _ := store.Get(k.ID)
+	// 具体规则生效：1 token 输入 × 3 = 3（兜底抢位会得到 1）
+	if want := 3.0; math.Abs(got.BilledCredit-want) > 1e-9 {
+		t.Fatalf("BilledCredit = %v, want %v (fallback rule must not win)", got.BilledCredit, want)
+	}
+}
+
+// TestTempKeyBillingSkipsFailedRequest 失败请求不计费也不计数：重试产生的 5xx
+// 不能算到使用者账上。
+func TestTempKeyBillingSkipsFailedRequest(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	k, plain := issueTempKeyWithRules(t, store, []apikeys.PriceRule{{Model: "", PerRequest: 1}})
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		return 500, `{"error":{"message":"boom"}}`, false
+	})
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+plain)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("expected failure, got %d", rec.Code)
+	}
+
+	got, _ := store.Get(k.ID)
+	if got.Requests != 0 || got.BilledCredit != 0 {
+		t.Fatalf("failed request must not be billed: %+v", got)
 	}
 }
 
