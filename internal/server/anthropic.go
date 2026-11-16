@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 )
 
 // ---------------------------------------------------------------------------
@@ -676,6 +679,19 @@ func anthropicErrorType(status int, code string) string {
 		return "rate_limit_error"
 	}
 	return "api_error"
+}
+
+// anthropicAuthErrorType 是「鉴权阶段」失败专用的 error.type 选择。
+//
+// 为什么不复用 anthropicErrorType(status, code)：402 在那张表里没有条目，
+// 会落到兜底的 api_error（Anthropic SDK 视为服务端故障并自动重试），而余额用尽
+// 重试一万次也不会变好。Anthropic 官方对「额度不足」返回 invalid_request_error
+// （credit balance is too low），这里对齐同一口径，客户端才不会傻等。
+func anthropicAuthErrorType(err error) string {
+	if errors.Is(err, apikeys.ErrExhausted) {
+		return "invalid_request_error"
+	}
+	return "authentication_error"
 }
 
 // parseOpenAIErrorBody 从 OpenAI 错误信封里取 code / message，非 JSON 时原样当 message。

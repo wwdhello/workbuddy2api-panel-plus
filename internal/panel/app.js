@@ -3079,19 +3079,22 @@ const AK_STATUS = {
   active: { cls: 'ok', text: '生效中' },
   expired: { cls: 'mute', text: '已到期' },
   revoked: { cls: 'bad', text: '已撤销' },
+  // 余额用尽：密钥没过期也没被撤销，但额度用完 → 网关 402 拒绝。
+  // 与「已到期」分开显示，否则管理员会去续期而问题在额度上。
+  exhausted: { cls: 'warn', text: '已用尽' },
 };
 
 async function loadApiKeys() {
   const tb = $('akBody');
   if (!tb) return;
-  if (!tb.children.length) tb.innerHTML = '<tr><td colspan="10"><div class="empty">读取中…</div></td></tr>';
+  if (!tb.children.length) tb.innerHTML = '<tr><td colspan="11"><div class="empty">读取中…</div></td></tr>';
   try {
     const d = await api('apikeys');
     akAll = d.keys || [];
     renderApiKeys();
   } catch (e) {
     akAll = [];
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="11"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('akNote').textContent = '读取失败';
     $('akCount').textContent = '';
   }
@@ -3137,7 +3140,14 @@ function akActionsCell(k) {
   const b = [];
   b.push('<button class="xs ghost" data-ak="usage" data-id="' + esc(k.id) + '">明细</button>');
   b.push('<button class="xs ghost" data-ak="edit" data-id="' + esc(k.id) + '">编辑</button>');
-  if (k.status === 'active') {
+  // 只有设了上限的密钥才给「充值」：不限额的密钥加额度无意义（服务端也会忽略），
+  // 摆个按不出效果的按钮比不摆更糟。
+  if (Number(k.credit_limit || 0) > 0) {
+    b.push('<button class="xs ghost" data-ak="topup" data-id="' + esc(k.id) + '">充值</button>');
+  }
+  // 「已用尽」仍算可用态（只是额度为 0）：管理员照样能撤销 / 立即到期，
+  // 否则唯一的操作只剩「充值」，想直接停掉这把密钥还得先去编辑里改上限。
+  if (k.status === 'active' || k.status === 'exhausted') {
     b.push('<button class="xs ghost" data-ak="expire" data-id="' + esc(k.id) + '">立即到期</button>');
     b.push('<button class="xs ghost" data-ak="revoke" data-id="' + esc(k.id) + '">撤销</button>');
   } else if (k.status === 'revoked') {
@@ -3152,7 +3162,7 @@ function renderApiKeys() {
   if (!tb) return;
   const list = akAll.filter(akMatch);
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="10"><div class="empty">' + (akAll.length ? '没有符合筛选条件的密钥' : '还没有临时密钥，点右上角「签发新密钥」') + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="11"><div class="empty">' + (akAll.length ? '没有符合筛选条件的密钥' : '还没有临时密钥，点右上角「签发新密钥」') + '</div></td></tr>';
   } else {
     tb.innerHTML = list.map(k => {
       const st = AK_STATUS[k.status] || { cls: 'mute', text: k.status };
@@ -3166,14 +3176,20 @@ function renderApiKeys() {
         '<td class="num">' + (k.requests || 0) + '</td>' +
         '<td class="num">' + (k.total_tokens ? fmtTok(k.total_tokens) : '—') + '</td>' +
         '<td class="num">' + akMoneyCell(k) + '</td>' +
+        '<td>' + akBalanceCell(k) + '</td>' +
         '<td>' + esc(ago(k.last_used_at)) + (k.last_ip ? '<div class="id">' + esc(k.last_ip) + '</div>' : '') + '</td>' +
         '<td style="white-space:nowrap">' + akActionsCell(k) + '</td>' +
         '</tr>';
     }).join('');
   }
   const active = akAll.filter(k => k.status === 'active').length;
+  // 「已用尽」单列计数：它仍是可用态（没过期没撤销），但调用会被 402 拒。
+  // 混进「生效中」会让管理员以为对方还能用，只报失效数又会让它彻底隐身。
+  const exhausted = akAll.filter(k => k.status === 'exhausted').length;
   $('akCount').textContent = list.length + ' / ' + akAll.length + ' 条';
-  $('akNote').textContent = akAll.length ? (active + ' 把生效中') : '暂无密钥';
+  $('akNote').textContent = akAll.length
+    ? (active + ' 把生效中' + (exhausted ? ' · ' + exhausted + ' 把已用尽' : ''))
+    : '暂无密钥';
 }
 
 /* 表格事件委托：按钮是 innerHTML 生成的，逐个绑 onclick 每次渲染都要重绑且易漏。 */
@@ -3185,6 +3201,7 @@ if (akBody) {
     const id = btn.dataset.id, act = btn.dataset.ak;
     if (act === 'edit') { openAkDialog(id); return; }
     if (act === 'usage') { openAkUsage(id); return; }
+    if (act === 'topup') { await akTopUp(id); return; }
     if (act === 'delete' && !confirm('删除会把这把密钥的记录彻底移除（不留痕）。若只是想停用，请用「撤销」或「立即到期」。确认删除？')) return;
     if (act === 'revoke' && !confirm('撤销后使用者立刻无法调用（记录保留，可再恢复）。确认撤销？')) return;
     if (act === 'expire' && !confirm('立即到期：使用者立刻无法调用，且到期时间会改为现在。确认？')) return;
@@ -3346,7 +3363,34 @@ function akMoneyCell(k) {
   return '<div class="n">' + esc(fmtCredit(billed)) + '</div>' + upBit + akRulesSummary(k);
 }
 
-// openAkUsage 打开「按模型用量明细」弹层（服务端 GET /panel/api/apikeys/{id}/usage）。
+// akBalanceCell 「余额」列：上限 / 剩余 / 进度。
+//
+// 三个容易踩的点：
+//  1. **不限额**（credit_limit 缺省/0）显示「不限额」，不画进度条——0 一旦被当成
+//     额度画进进度条，界面会显示「0 / 0 = 已用尽」，而实际是无限额；
+//  2. **设了上限却没配价目表**：金额恒 0，余额永远不会消耗，必须提示，否则管理员
+//     以为设了个能拦住的闸门，实际谁也用不完；
+//  3. 剩余按 credit_limit - spent 现算（服务端也给了 remaining，这里用同一口径），
+//     超支时钳到 0 而不是显示负数。
+function akBalanceCell(k) {
+  const limit = Number(k.credit_limit || 0);
+  if (!(limit > 0)) return '<span class="tag mute">不限额</span>';
+  const spent = Number(k.spent != null ? k.spent : (k.billed_credit || 0));
+  const left = Math.max(0, limit - spent);
+  const pct = Math.min(100, Math.max(0, spent / limit * 100));
+  const over = spent >= limit;
+  const cls = over ? 'bad' : pct >= 80 ? 'warn' : 'ok';
+  const bar = '<div class="akbar"><i class="' + cls + '" style="width:' + pct.toFixed(1) + '%"></i></div>';
+  let html = '<div class="n">' + esc(fmtCredit(left)) + ' <span class="id">/ ' + esc(fmtCredit(limit)) + '</span></div>' + bar;
+  if (!(k.price_rules || []).length) {
+    html += '<div class="id">未配计费规则，余额不会消耗</div>';
+  } else if (over) {
+    html += '<div class="id">已用尽，调用将被拒（402）</div>';
+  }
+  return html;
+}
+
+// openAkUsage
 async function openAkUsage(id) {
   const k = akAll.find(x => x.id === id) || {};
   $('akUsageWho').textContent = (k.name || k.prefix || '') + (k.name && k.prefix ? ' · ' + k.prefix : '');
@@ -3394,6 +3438,37 @@ function renderAkUsage(rows, k) {
 if ($('btnAkUsageClose')) $('btnAkUsageClose').onclick = () => $('akUsageVeil').classList.remove('on');
 if ($('btnAkAddRule')) $('btnAkAddRule').onclick = () => { $('akRulesBody').appendChild(akRuleRow({})); akRulesSync(); };
 
+// akTopUp 充值：问一个增量，服务端把它加到上限上（不是覆盖）。
+//
+// 为什么不复用编辑弹窗里的「余额上限」输入框：那个框是**总计**，充值要的是**增量**。
+// 让管理员自己算「已用 + 想加的」，算错就是超发或欠发，而这正是最需要对得上的数字。
+async function akTopUp(id) {
+  const k = akAll.find(x => x.id === id) || {};
+  const cur = Number(k.credit_limit || 0);
+  const spent = Number(k.spent != null ? k.spent : (k.billed_credit || 0));
+  const raw = prompt(
+    '给「' + (k.name || k.prefix || id) + '」增加多少额度？\n' +
+    '当前上限 ' + fmtCredit(cur) + '，已用 ' + fmtCredit(spent) +
+    '，剩余 ' + fmtCredit(Math.max(0, cur - spent)) + '。\n' +
+    '输入要「增加」的数额（单位与计费规则一致）。',
+    fmtCredit(Math.max(0, cur - spent)) || '0');
+  if (raw === null) return;
+  const amount = Number(String(raw).trim());
+  if (!Number.isFinite(amount) || amount <= 0) {
+    toast('请输入大于 0 的数额', 'bad');
+    return;
+  }
+  try {
+    await api('apikeys/' + encodeURIComponent(id) + '/topup', {
+      method: 'POST', body: JSON.stringify({ amount }),
+    });
+    toast('已充值 ' + fmtCredit(amount), 'ok');
+    await loadApiKeys();
+  } catch (e) {
+    toast('充值失败：' + e.message, 'bad');
+  }
+}
+
 // openAkDialog 打开签发/编辑弹窗。id 非空 = 编辑（此时不显示明文，也不需要）。
 function openAkDialog(id) {
   akEditingId = id || '';
@@ -3409,6 +3484,9 @@ function openAkDialog(id) {
     $('akAtWrap').hidden = false;
     const at = k ? parseAPITime(k.expires_at) : 0;
     $('akAt').value = at ? toLocalInputValue(at) : '';
+    // 余额上限：0 = 不限额 → 输入框留空（而不是显示 0，0 会被读成「额度是 0」）。
+    const lim = k ? Number(k.credit_limit || 0) : 0;
+    $('akLimit').value = lim > 0 ? String(lim) : '';
     akSetRules(k ? (k.price_rules || []) : []);
   } else {
     $('akName').value = '';
@@ -3416,6 +3494,7 @@ function openAkDialog(id) {
     $('akTTL').value = '24';
     $('akAtWrap').hidden = true;
     $('akAt').value = '';
+    $('akLimit').value = '';
     akSetRules([]);
   }
   $('akVeil').classList.add('on');
@@ -3440,6 +3519,17 @@ async function submitAkDialog() {
     note: $('akNoteInput').value.trim(),
     models,
   };
+  // 余额上限：空 = 不限额（0）。编辑时也照发——服务端「同值不写盘」，
+  // 不像 price_rules 那样存在「老后端没返回该字段导致被清空」的风险
+  // （credit_limit 一直随列表返回，缺省就是 0，语义本就是「不限额」）。
+  const limitRaw = String($('akLimit').value || '').trim();
+  const limitNum = limitRaw === '' ? 0 : Number(limitRaw);
+  if (!Number.isFinite(limitNum) || limitNum < 0) {
+    $('akErr').textContent = '余额上限必须是不小于 0 的数字（0 = 不限额）';
+    $('akErr').hidden = false;
+    return;
+  }
+  body.credit_limit = limitNum;
   const rules = akCollectRules();
   // price_rules 只在「用户真的改过」时才提交：编辑弹窗若因老版本后端没返回
   // price_rules 而渲染成空表，无条件提交就会把既有价目表静默清空。
@@ -3493,6 +3583,10 @@ function showAkPlain(plain, rec) {
   // 价目表在刷新后可在列表「金额」列查看，这里只说明「有没有定价」。
   const nRules = rec && (rec.price_rules || []).length;
   bits.push(nRules ? '计费：' + nRules + ' 条规则' : '计费：未配置（只统计不收费）');
+  const lim = rec ? Number(rec.credit_limit || 0) : 0;
+  // 设了上限却没配规则 = 闸门永远不落：这里必须说清，否则管理员以为额度已经生效。
+  if (lim > 0) bits.push('余额上限：' + fmtCredit(lim) + (nRules ? '（用尽即拒）' : '（⚠ 无计费规则，余额不会消耗）'));
+  else bits.push('余额：不限额');
   $('akPlainMeta').textContent = bits.join(' · ');
   $('akPlainVeil').classList.add('on');
 }

@@ -207,11 +207,14 @@ func isChatPath(p string) bool {
 
 // withAuth 是 OpenAI 系端点（chat/responses/models/status）的鉴权包装：
 // 接受管理员密钥或面板签发的临时 SK，失败按 OpenAI 错误信封返回。
+//
+// 状态码由 authStatus 决定：余额用尽 402 insufficient_quota，其余 401
+// invalid_api_key。
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r2, res := h.authenticate(r)
 		if res.err != nil {
-			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", authErrorMessage(res.err))
+			writeOpenAIError(w, authStatus(res.err), authErrorCode(res.err), authErrorMessage(res.err))
 			return
 		}
 		next(w, r2)
@@ -224,7 +227,7 @@ func (h *Handler) withAuthAnthropic(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r2, res := h.authenticate(r)
 		if res.err != nil {
-			writeAnthropicError(w, http.StatusUnauthorized, "authentication_error", authErrorMessage(res.err))
+			writeAnthropicError(w, authStatus(res.err), anthropicAuthErrorType(res.err), authErrorMessage(res.err))
 			return
 		}
 		next(w, r2)

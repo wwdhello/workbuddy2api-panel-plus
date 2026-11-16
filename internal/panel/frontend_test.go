@@ -1326,6 +1326,97 @@ process.stdout.write(JSON.stringify(out));`
 	}
 }
 
+// TestAppJSAkBalanceCell 「余额」列的三种显示分支（不限额 / 正常 / 用尽）。
+//
+// 这一列直接决定管理员「敢不敢再借出去」，所以三个分支都必须被钉住：
+//  1. credit_limit 缺省/0 = 不限额，必须显示「不限额」而**不是** 0/0 的进度条
+//     （把 0 当额度画出来，界面就是「已用尽」的样子，而实际是无限额）；
+//  2. 设了上限却没配价目表：金额恒 0、余额永不消耗，必须显式提示，
+//     否则管理员以为设了一道闸门，实际谁也用不完；
+//  3. 已用尽：提示调用会被拒（402），且剩余不得显示负数。
+func TestAppJSAkBalanceCell(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; ak balance cell test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function akBalanceCell');
+const end = src.indexOf('// openAkUsage');
+if (start < 0 || end < 0 || end < start) throw new Error('akBalanceCell region not found');
+const ctx = {
+  esc: s => String(s == null ? '' : s),
+  fmtCredit: v => String(v == null ? 0 : v),
+  Math, Number, String,
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nthis.akBalanceCell = akBalanceCell;', ctx);
+// 规则：billed_credit 与 spent 同值；缺 spent 时必须回退到 billed_credit。
+const rules = [{ model: '' }];
+const out = {
+  unlimited: ctx.akBalanceCell({ credit_limit: 0, price_rules: rules }),
+  missing: ctx.akBalanceCell({}),
+  fresh: ctx.akBalanceCell({ credit_limit: 10, spent: 0, price_rules: rules }),
+  warn: ctx.akBalanceCell({ credit_limit: 10, spent: 9, price_rules: rules }),
+  over: ctx.akBalanceCell({ credit_limit: 10, spent: 12, price_rules: rules }),
+  fallbackSpent: ctx.akBalanceCell({ credit_limit: 10, billed_credit: 2.5, price_rules: rules }),
+  noRules: ctx.akBalanceCell({ credit_limit: 10, spent: 0, price_rules: [] }),
+};
+process.stdout.write(JSON.stringify(out));`
+
+	f, err := os.CreateTemp(t.TempDir(), "akbal-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ak balance cell node test failed: %v\n%s", err, out)
+	}
+	var got struct {
+		Unlimited     string `json:"unlimited"`
+		Missing       string `json:"missing"`
+		Fresh         string `json:"fresh"`
+		Warn          string `json:"warn"`
+		Over          string `json:"over"`
+		FallbackSpent string `json:"fallbackSpent"`
+		NoRules       string `json:"noRules"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode node output: %v\n%s", err, out)
+	}
+	for name, html := range map[string]string{"unlimited": got.Unlimited, "missing": got.Missing} {
+		if !strings.Contains(html, "不限额") {
+			t.Fatalf("%s: 没设上限必须显示「不限额」，got %s", name, html)
+		}
+		if strings.Contains(html, "akbar") {
+			t.Fatalf("%s: 不限额不该画进度条（0 会被读成「额度用光」），got %s", name, html)
+		}
+	}
+	if !strings.Contains(got.Fresh, "10") || strings.Contains(got.Fresh, "已用尽") {
+		t.Fatalf("fresh: 应显示剩余 10 / 上限 10 且未用尽，got %s", got.Fresh)
+	}
+	if !strings.Contains(got.Warn, "warn") {
+		t.Fatalf("warn: 已用 90%% 应给警示色（class warn），got %s", got.Warn)
+	}
+	if !strings.Contains(got.Over, "已用尽") || !strings.Contains(got.Over, "bad") {
+		t.Fatalf("over: 用尽应显示「已用尽」且进度条为 bad，got %s", got.Over)
+	}
+	if strings.Contains(got.Over, "-2") {
+		t.Fatalf("over: 剩余不得显示负数，got %s", got.Over)
+	}
+	if !strings.Contains(got.FallbackSpent, "7.5") {
+		t.Fatalf("fallbackSpent: 缺 spent 时应回退到 billed_credit（10-2.5=7.5），got %s", got.FallbackSpent)
+	}
+	if !strings.Contains(got.NoRules, "未配计费规则") {
+		t.Fatalf("noRules: 设了上限但没配价目表必须提示余额不会消耗，got %s", got.NoRules)
+	}
+}
+
 // TestIndexAKTableColumnCount 密钥表的表头列数与 app.js 里的 colspan 必须一致。
 //
 // 为什么单拉一个用例：新增一列（金额）时忘了改 colspan，

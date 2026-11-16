@@ -196,6 +196,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/apikeys/models", p.withAuth(p.apiKeyModels))
 	p.mux.HandleFunc("GET /panel/api/apikeys/{id}/usage", p.withAuth(p.apiKeyUsage))
 	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/update", p.withAuth(p.apiKeyUpdate))
+	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/topup", p.withAuth(p.apiKeyTopUp))
 	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/revoke", p.withAuth(p.apiKeyRevoke))
 	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/restore", p.withAuth(p.apiKeyRestore))
 	p.mux.HandleFunc("POST /panel/api/apikeys/{id}/expire", p.withAuth(p.apiKeyExpire))

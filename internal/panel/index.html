@@ -333,6 +333,13 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 .akrule .rm:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); }
 .akrules-empty { padding: 12px 4px; color: var(--ink-3); font-size: 12px; }
 #akUsageBox { max-height: 52vh; overflow: auto; }
+/* 余额进度条：只用一条 4px 的横条表达「还剩多少比例」，不引入图表库。
+   宽度用百分比，颜色沿用 ok / warn / bad 三档（与状态徽标同一套语义）。 */
+.akbar { height: 4px; border-radius: 2px; background: var(--surface-2); margin-top: 4px; overflow: hidden; }
+.akbar > i { display: block; height: 100%; border-radius: 2px; background: var(--ink-3); }
+.akbar > i.ok { background: var(--ok); }
+.akbar > i.warn { background: var(--warn); }
+.akbar > i.bad { background: var(--bad); }
 /* ── 弹层 ─────────────────────────────────────────────────────────── */
 .veil { position: fixed; inset: 0; background: rgba(6,8,13,.62); backdrop-filter: blur(2px); display: none; z-index: 60; }
 .veil.on { display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -828,13 +835,14 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <option value="active">生效中</option>
             <option value="expired">已到期</option>
             <option value="revoked">已撤销</option>
+            <option value="exhausted">已用尽</option>
           </select>
           <span class="grow"></span>
           <span class="note" id="akCount"></span>
         </div>
         <div class="tbl-wrap">
           <table class="acc zebra ak">
-            <thead><tr><th>名称</th><th>前缀</th><th>状态</th><th>可用模型</th><th>到期</th><th class="num">请求</th><th class="num">Token</th><th class="num">金额</th><th>最近使用</th><th>操作</th></tr></thead>
+            <thead><tr><th>名称</th><th>前缀</th><th>状态</th><th>可用模型</th><th>到期</th><th class="num">请求</th><th class="num">Token</th><th class="num">金额</th><th>余额</th><th>最近使用</th><th>操作</th></tr></thead>
             <tbody id="akBody"></tbody>
           </table>
         </div>
@@ -1362,6 +1370,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <button type="button" class="xs ghost" id="btnAkAddRule" style="margin-top:8px">+ 添加规则</button>
         <span class="hint">模型写法与「可用模型」一致：留空 = 兜底价，<code>glm-5.2</code> = 任意域，<code>cn:glm-5.2</code> = 精确，<code>cn:claude*</code> = 前缀。缓存列留空 = 命中按输入价计，填 0 = 免费。金额单位自定（美元 / 元 / 积分），按<b>实际上游模型</b>入账。</span>
       </div>
+      <label class="fld"><span class="lb">余额上限 <span class="hint" style="display:inline">（留空 / 0 = 不限额）</span></span>
+        <input id="akLimit" type="number" min="0" step="any" inputmode="decimal" placeholder="例如 10；用尽后该密钥调用会被拒绝">
+        <span class="hint" id="akLimitHint">余额 = 上限 − 已消费金额，单位与上面的计费规则一致。改这里等于「改成总额度」，只想加额度请用列表里的「充值」。<b>没有配计费规则的密钥金额恒为 0，余额永远不会消耗。</b></span>
+      </label>
       <label class="fld"><span class="lb">备注</span>
         <input id="akNoteInput" placeholder="可选，例如用途 / 联系方式" autocomplete="off">
       </label>

@@ -375,3 +375,181 @@ func TestAPIKeyUsageEndpoint(t *testing.T) {
 		t.Fatalf("no store: code=%d want 501", rec.Code)
 	}
 }
+
+// TestAPIKeysCreditLimit 余额上限的面板契约：签发带上、列表透出
+// （credit_limit / spent / remaining 三个键）、update 的「缺省 = 不改 / 0 = 取消」
+// 语义，以及用尽后状态变成 exhausted。
+//
+// update 的边界是重点：若 credit_limit 用值类型接收，前端只改到期时间就会把上限
+// 静默清成 0（= 取消限额），而这种事故只会在「下个月发现有人白用了一个月」时暴露。
+func TestAPIKeysCreditLimit(t *testing.T) {
+	store, err := apikeys.New("")
+	if err != nil {
+		t.Fatalf("apikeys.New: %v", err)
+	}
+	p := New(Config{Version: "test", APIKey: "test-key", TempKeys: store})
+
+	rec := doPanel(t, p, "POST", "/panel/api/apikeys",
+		`{"name":"限额用户","credit_limit":10,"price_rules":[{"model":"","per_request":1}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var created struct {
+		Key    string          `json:"key"`
+		Record json.RawMessage `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	key := decodeKey(t, created.Record)
+	if key.CreditLimit != 10 {
+		t.Fatalf("create record CreditLimit = %v, want 10", key.CreditLimit)
+	}
+
+	// 列表必须透出三个键：credit_limit（上限）、spent（已消费）、remaining（剩余）。
+	// 前端的「余额」列只读这三个，不再拿 billed_credit 自己换算。
+	rec = doPanel(t, p, "GET", "/panel/api/apikeys", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var listBody struct {
+		Keys []struct {
+			ID          string   `json:"id"`
+			CreditLimit float64  `json:"credit_limit"`
+			Spent       float64  `json:"spent"`
+			Remaining   *float64 `json:"remaining"`
+			Status      string   `json:"status"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listBody); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(listBody.Keys) != 1 {
+		t.Fatalf("list keys = %+v", listBody.Keys)
+	}
+	if got := listBody.Keys[0]; got.CreditLimit != 10 || got.Spent != 0 ||
+		got.Remaining == nil || *got.Remaining != 10 || got.Status != "active" {
+		t.Fatalf("fresh key row = %+v", got)
+	}
+
+	// update 不带 credit_limit → 不改（不能因为「只改名字」就把上限清掉）。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update", `{"note":"改备注"}`); rec.Code != http.StatusOK {
+		t.Fatalf("update note: code=%d body=%s", rec.Code, rec.Body)
+	}
+	if after, _ := store.Get(key.ID); after.CreditLimit != 10 {
+		t.Fatalf("omitted credit_limit must not clear it, got %v", after.CreditLimit)
+	}
+
+	// 花掉 10（PerRequest=1 × 10 次）→ 恰好用尽，列表状态变 exhausted。
+	for i := 0; i < 10; i++ {
+		store.Record(key.ID, apikeys.Delta{Realm: "cn", Model: "m"})
+	}
+	rec = doPanel(t, p, "GET", "/panel/api/apikeys", "")
+	var exhausted struct {
+		Keys []struct {
+			Status    string   `json:"status"`
+			Spent     float64  `json:"spent"`
+			Remaining *float64 `json:"remaining"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &exhausted); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if got := exhausted.Keys[0]; got.Status != "exhausted" || got.Spent != 10 ||
+		got.Remaining == nil || *got.Remaining != 0 {
+		t.Fatalf("exhausted key row = %+v", got)
+	}
+
+	// 显式 credit_limit:0 → 取消限额，状态回到 active（充值/提额的反向操作）。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update", `{"credit_limit":0}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear limit: code=%d body=%s", rec.Code, rec.Body)
+	}
+	rec = doPanel(t, p, "GET", "/panel/api/apikeys", "")
+	var cleared struct {
+		Keys []struct {
+			CreditLimit float64  `json:"credit_limit"`
+			Remaining   *float64 `json:"remaining"`
+			Status      string   `json:"status"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cleared); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	// 不限额的密钥 remaining 必须是 null（前端据此显示「不限额」），而不是 0——
+	// 0 会被画进进度条，看起来像「额度用光了」。
+	if got := cleared.Keys[0]; got.CreditLimit != 0 || got.Remaining != nil || got.Status != "active" {
+		t.Fatalf("unlimited row = %+v", got)
+	}
+
+	// 负上限在面板侧归零（= 不限额），不报错：输入手误不该让整次保存失败。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/update", `{"credit_limit":-5}`); rec.Code != http.StatusOK {
+		t.Fatalf("negative limit: code=%d body=%s", rec.Code, rec.Body)
+	}
+	if after, _ := store.Get(key.ID); after.CreditLimit != 0 {
+		t.Fatalf("negative limit must clamp to 0, got %v", after.CreditLimit)
+	}
+}
+
+// TestAPIKeyTopUp 充值端点：加增量（不是覆盖），非法数额 400，未知 id 404，
+// 未开功能 501，且充值后密钥立刻恢复可用。
+func TestAPIKeyTopUp(t *testing.T) {
+	store, err := apikeys.New("")
+	if err != nil {
+		t.Fatalf("apikeys.New: %v", err)
+	}
+	p := New(Config{Version: "test", APIKey: "test-key", TempKeys: store})
+
+	rec := doPanel(t, p, "POST", "/panel/api/apikeys",
+		`{"name":"充值用户","credit_limit":1,"price_rules":[{"model":"","per_request":1}]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var created struct {
+		Record json.RawMessage `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	key := decodeKey(t, created.Record)
+
+	// 花光上限 → exhausted。
+	store.Record(key.ID, apikeys.Delta{Realm: "cn", Model: "m"})
+	if after, _ := store.Get(key.ID); !after.Exhausted() {
+		t.Fatalf("key should be exhausted: %+v", after)
+	}
+
+	// 充值 5：上限 1 + 5 = 6，已用仍是 1 → 剩余 5，状态回到 active。
+	rec = doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/topup", `{"amount":5}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("topup: code=%d body=%s", rec.Code, rec.Body)
+	}
+	var topped struct {
+		Record json.RawMessage `json:"record"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &topped); err != nil {
+		t.Fatalf("decode topup: %v", err)
+	}
+	after := decodeKey(t, topped.Record)
+	if after.CreditLimit != 6 || after.BilledCredit != 1 {
+		t.Fatalf("topup must raise the limit and keep spend: %+v", after)
+	}
+	if view := newAPIKeyView(after, time.Now()); view.Status != "active" {
+		t.Fatalf("topped-up key status = %q, want active", view.Status)
+	}
+
+	// 非法数额：0 / 负 / 空体一律 400（充值 0 元不是「什么都不做」，是调用方算错了）。
+	for _, body := range []string{`{"amount":0}`, `{"amount":-3}`, `{}`} {
+		if rec := doPanel(t, p, "POST", "/panel/api/apikeys/"+key.ID+"/topup", body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("topup %s: code=%d want 400 body=%s", body, rec.Code, rec.Body)
+		}
+	}
+
+	// 未知 id → 404；未开功能 → 501。
+	if rec := doPanel(t, p, "POST", "/panel/api/apikeys/k_nope/topup", `{"amount":1}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown id topup: code=%d want 404 body=%s", rec.Code, rec.Body)
+	}
+	bare := New(Config{Version: "test", APIKey: "test-key"})
+	if rec := doPanel(t, bare, "POST", "/panel/api/apikeys/k_x/topup", `{"amount":1}`); rec.Code != http.StatusNotImplemented {
+		t.Fatalf("no store topup: code=%d want 501 body=%s", rec.Code, rec.Body)
+	}
+}

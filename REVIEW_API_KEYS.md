@@ -328,8 +328,9 @@ store（`apikeys.Store`），两者共享同一个实例——于是面板上一
 
 ## 7. 边界与「本期不做」
 
-- **不做配额类限制**：没有 QPS / 并发 / 每日 token / 每月额度上限。要按额度计费，请在这之上
-  另加一层，或改用「按号分配」。当前 `requests` / `total_tokens` 只是**展示统计**，不参与准入。
+- ~~**不做配额类限制**~~ → **已补充「余额上限」**（后续提交，见 [`REVIEW_TEMP_SK_BILLING.md`](REVIEW_TEMP_SK_BILLING.md)
+  与 [`REVIEW_TEMP_SK_QUOTA.md`](REVIEW_TEMP_SK_QUOTA.md)）：`credit_limit` > 0 且累计金额用尽 → 网关 402
+  `insufficient_quota`。仍**没有** QPS / 并发 / 每日 token / 每月额度上限这类限流，也不做预付式结算。
 - **不支持找回明文**：服务端只有摘要。丢了就是丢了，只能重新签发（面板上「编辑」不会改明文）。
 - **不支持临时 SK 登录面板**：面板鉴权仍只认 `VerifyBearer(管理员 api_key)`。
   本期没有「子账号 / 最小权限管理员」的概念。

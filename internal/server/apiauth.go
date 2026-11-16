@@ -58,7 +58,9 @@ type authResult struct {
 	tempKey apikeys.Key
 	// isTemp 报告是否由临时 SK 放行（管理员密钥与「未启用鉴权」都是 false）。
 	isTemp bool
-	// err 非 nil 表示拒绝；值为 apikeys.ErrUnknown / ErrExpired / ErrRevoked。
+	// err 非 nil 表示拒绝；值为 apikeys.ErrUnknown / ErrExpired / ErrRevoked，
+	// 或余额用尽时的 apikeys.ErrExhausted（状态码 402，不是 401——密钥本身有效，
+	// 缺的是额度；混成 401 会让客户端以为密钥过期而去重签，问题反而更糟）。
 	err error
 }
 
@@ -86,8 +88,19 @@ func (h *Handler) authenticate(r *http.Request) (*http.Request, authResult) {
 	if err != nil {
 		return r, authResult{err: err}
 	}
-	// 命中：把密钥元数据挂进 context，供模型准入与用量累加取用。
+	// 余额闸门：密钥有效但额度用尽 → 拒绝。
+	//
+	// 放在鉴权层（而不是 chatCompletions 里）的唯一理由：/v1/chat/completions、
+	// /v1/messages、/v1/responses 三条协议共用这一个出口，一处判定即全覆盖；
+	// 写进 chatCompletions 也行，但那样每加一条新端点都得记得复制一次。
+	//
+	// 副作用是 /v1/models 与 /status 在余额用尽时也一起拒绝——这是有意的：
+	// 一把「已停用」的密钥不该还能拿模型清单（否则使用者会以为只是某个模型不可用，
+	// 继续换模型重试）。上下文里照旧挂着密钥元数据，方便上层记录「是谁」。
 	ctx := context.WithValue(r.Context(), tempKeyCtxKey{}, key)
+	if key.Exhausted() {
+		return r.WithContext(ctx), authResult{tempKey: key, isTemp: true, err: apikeys.ErrExhausted}
+	}
 	return r.WithContext(ctx), authResult{tempKey: key, isTemp: true}
 }
 
@@ -100,9 +113,32 @@ func authErrorMessage(err error) string {
 		return "this API key has expired, please ask the administrator to extend or issue a new one"
 	case errors.Is(err, apikeys.ErrRevoked):
 		return "this API key has been revoked by the administrator"
+	case errors.Is(err, apikeys.ErrExhausted):
+		return "this API key has run out of balance, please ask the administrator to top up"
 	default:
 		return "missing or invalid API key"
 	}
+}
+
+// authStatus 把鉴权失败原因映射成 HTTP 状态码。
+//
+// 只有「余额用尽」是 402 Payment Required（OpenAI 语义 = insufficient_quota），
+// 其余一律 401。分开的理由：402 是可充值解决的额度问题，401 是身份问题；客户端
+// 与使用者看到的下一步动作完全不同（找管理员充值 vs 检查密钥是否贴错）。
+func authStatus(err error) int {
+	if errors.Is(err, apikeys.ErrExhausted) {
+		return http.StatusPaymentRequired
+	}
+	return http.StatusUnauthorized
+}
+
+// authErrorCode 给 OpenAI 错误信封挑一个 code（402 用 insufficient_quota，
+// 便于客户端按 code 分支处理；其余保持历史值 invalid_api_key，零回归）。
+func authErrorCode(err error) string {
+	if errors.Is(err, apikeys.ErrExhausted) {
+		return "insufficient_quota"
+	}
+	return "invalid_api_key"
 }
 
 // modelAllowed 判定当前请求能不能用 realm + bareModel 这个模型。

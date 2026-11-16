@@ -170,7 +170,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖） |
 | **原生 Anthropic Messages 端点** | 新增 `POST /v1/messages` 与 `POST /v1/messages/count_tokens`：Claude Code / Anthropic SDK 可直接接入。**协议翻译层**——请求翻译成既有 OpenAI chat 请求，复用同一条选号 / 轮转 / 冷却 / 熔断 / 会话粘性 / 在途租约 / 统计 / 成本记账管线，响应再翻译回 Anthropic 协议；流式与非流式均覆盖，双头鉴权（`Authorization: Bearer` 或 `x-api-key`）。详见 [`REVIEW_ANTHROPIC_MESSAGES.md`](REVIEW_ANTHROPIC_MESSAGES.md) |
 | **原生 OpenAI Responses API 端点** | 新增 `POST /v1/responses`：Codex CLI / Responses SDK 可直接接入。同样为**协议翻译层**，复用 chat 全链路；`instructions` / `input`（字符串或 item 数组）/ 扁平 `tools` / `function_call(_output)` 双向翻译，流式按官方事件序列（`response.created` → … → `response.completed`，`sequence_number` 从 0）输出，`[DONE]` 不外泄。详见 [`REVIEW_CODEX_RESPONSES.md`](REVIEW_CODEX_RESPONSES.md) |
-| **临时 SK 管理（密钥页）** | 面板「密钥」视图签发**用户级临时密钥**给不想让进后台的人：可设到期（相对时长 / 指定时刻）、可「立即到期」、可撤销 / 恢复 / 删除，可限定可用模型白名单（`cn:deepseek*` 前缀通配）。服务端只存 SHA-256 摘要，明文只在签发响应里显示一次；临时 SK 只能调 `/v1/*`，进 `/panel/` 与 `/status` 直接 403，`/v1/models` 只列白名单内模型，越权模型在选号前就 403（零上游调用）。**可选配按模型计费规则**（留空 = 只统计不收费）：金额在每次成功请求写入时按当次规则累加，改价不溯及历史账；列表「金额」列与「明细」弹层（按模型 请求 / 输入 / 输出 / 缓存命中 / 缓存率 / 金额）可直接对账。详见 [`REVIEW_API_KEYS.md`](REVIEW_API_KEYS.md) 与 [`REVIEW_TEMP_SK_BILLING.md`](REVIEW_TEMP_SK_BILLING.md) |
+| **临时 SK 管理（密钥页）** | 面板「密钥」视图签发**用户级临时密钥**给不想让进后台的人：可设到期（相对时长 / 指定时刻）、可「立即到期」、可撤销 / 恢复 / 删除，可限定可用模型白名单（`cn:deepseek*` 前缀通配）。服务端只存 SHA-256 摘要，明文只在签发响应里显示一次；临时 SK 只能调 `/v1/*`，进 `/panel/` 与 `/status` 直接 403，`/v1/models` 只列白名单内模型，越权模型在选号前就 403（零上游调用）。**可选配按模型计费规则**（留空 = 只统计不收费）：金额在每次成功请求写入时按当次规则累加，改价不溯及历史账；列表「金额」列与「明细」弹层（按模型 请求 / 输入 / 输出 / 缓存命中 / 缓存率 / 金额）可直接对账。**可选设余额上限**（`credit_limit`，缺省 0 = 不限额）：累计金额用尽即拒绝调用（402 `insufficient_quota`，Anthropic 端点 `invalid_request_error`），面板「余额」列显示剩余 / 上限与进度条，支持一键「充值」（调高上限、已消费额不动）。详见 [`REVIEW_API_KEYS.md`](REVIEW_API_KEYS.md)、[`REVIEW_TEMP_SK_BILLING.md`](REVIEW_TEMP_SK_BILLING.md) 与 [`REVIEW_TEMP_SK_QUOTA.md`](REVIEW_TEMP_SK_QUOTA.md) |
 
 ### 同步上游
 
@@ -664,7 +664,7 @@ http://127.0.0.1:7863/panel/
 | **积分构成** | **积分到期分布**（按批次到期日聚合，颜色区分账号）+ **账号对比**（按来源归并的面额 / 余额 / 包数卡片与混合构成条）+ 逐包明细（按到期日排序，默认展开最近到期的 `panel.package_detail_limit` 个，其余与已用完的包折叠） |
 | **任务中心** | 成长任务队列：一键扫描全部账号待办 → 按账号排队执行（账号内串行，账号间可选并发 1-3），进度实时更新；另含开学季券码查询。详见 [任务中心](#-任务中心面板新视图) |
 | **模型与档位** | 实时查询上游：每模型的积分倍率（含限时免费 / 夜间折扣等**生效价**与划线牌价）、默认思考档、支持的档位（含「off（可关）」）、上下文长度与最大输出；存在探测数据时最大输出列显示**实测上限与钳制告警**（见「探测模型真实输出上限」）。支持**按条件查询**：关键词（ID / 名称 / 描述 / 厂商 / 标签，空格分词 AND）、域（CN / Global）、能力（工具 / 视觉 / 思考 / 默认）、思考档位、价格（折扣 / 限时免费 / 打折），以及按倍率 / 上下文 / 最大输出 / ID 排序 |
-| **密钥** | 临时 SK 管理：签发（一次显示明文）/ 列表（名称·备注·前缀·状态·可用模型·到期·请求数·Token·金额·最近使用与来源 IP）/ 编辑（改期、改白名单、改名与备注、**改计费规则**）/ 立即到期 / 撤销 / 恢复 / 删除 / **用量明细**（按模型：请求·输入·输出·缓存命中·缓存率·金额，按金额倒序）；支持按名称·备注·前缀·模型搜索与按状态筛选。**明文不可找回**（服务端只存摘要），只能重新签发 |
+| **密钥** | 临时 SK 管理：签发（一次显示明文）/ 列表（名称·备注·前缀·状态·可用模型·到期·请求数·Token·金额·**余额**·最近使用与来源 IP）/ 编辑（改期、改白名单、改名与备注、**改计费规则**、**改余额上限**）/ **充值**（加额度）/ 立即到期 / 撤销 / 恢复 / 删除 / **用量明细**（按模型：请求·输入·输出·缓存命中·缓存率·金额，按金额倒序）；支持按名称·备注·前缀·模型搜索与按状态筛选。**明文不可找回**（服务端只存摘要），只能重新签发 |
 | **配置** | 在线编辑 config.json：服务（监听地址 / API 密钥 / 单账号明细条数）、定时任务（签到 / 保活 / 旅行 / 活跃 / 成长任务五类时点与开关 + 余额刷新间隔）、账号池与流量治理、上游与高级（超时 / 出站 UA / 提示词模式 / 指纹脱敏 / 粘性路由）、日志（调用来源记录开关） |
 | **运行日志** | **请求记录表**（时间 / 结果 / 模型 / 账号 / **来源 IP** / **User-Agent** / 耗时 / Token / 积分 / 请求 ID），支持按 IP·UA·模型·账号·请求 ID 与结果筛选、读取条数、时间范围；下方 **运行日志** 按「任务 / 对话 / 系统」分频道，可开关自动滚动 |
 
@@ -702,7 +702,7 @@ http://127.0.0.1:7863/panel/
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
 | 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` |
 | 写入 | `POST config`（校验 → 落盘 → 热应用，返回需重启字段清单）· `POST usage/save`（立即把内存用量落盘） |
-| 临时 SK | `GET apikeys` · `GET apikeys/models`（可用模型目录，供白名单多选）· `POST apikeys`（签发，响应含一次性明文 `key`，可带 `price_rules`）· `POST apikeys/{id}/update`（改期 / 改模型 / 改名与备注 / 改计费规则）· `GET apikeys/{id}/usage`（按模型用量与金额明细）· `POST apikeys/{id}/revoke` · `restore` · `expire` · `delete` |
+| 临时 SK | `GET apikeys` · `GET apikeys/models`（可用模型目录，供白名单多选）· `POST apikeys`（签发，响应含一次性明文 `key`，可带 `price_rules`）· `POST apikeys/{id}/update`（改期 / 改模型 / 改名与备注 / 改计费规则 / 改余额上限）· `POST apikeys/{id}/topup`（加额度，body `{"amount":n}`）· `GET apikeys/{id}/usage`（按模型用量与金额明细）· `POST apikeys/{id}/revoke` · `restore` · `expire` · `delete` |
 
 账号运维操作均落到池既有入口（`Revive`/`Disable`/`Remove` 等），与 `/status` 观测口径一致。
 
@@ -724,6 +724,7 @@ http://127.0.0.1:7863/panel/
 | 能调 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` | ✅ 不限模型 | ✅ 受白名单约束 |
 | `/v1/models` | 全量目录 | 只列白名单内模型 |
 | 到期 / 撤销 | 改 `api_key` 即全体失效 | 单把独立，可设到期、可随时撤销 |
+| 余额上限 | ❌（不限） | ✅ 可选，用尽即拒绝（402 `insufficient_quota`） |
 
 > 什么时候用它：把网关借给同事 / 朋友 / 外包，但不想让对方进后台看账号池、改配置、动别人的号。
 
@@ -737,11 +738,11 @@ http://127.0.0.1:7863/panel/
 curl -s http://127.0.0.1:7863/panel/api/apikeys \
   -H "Authorization: Bearer $ADMIN_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"张三","ttl_hours":24,"models":["cn:deepseek*"],"note":"外包，11/5 交付"}'
+  -d '{"name":"张三","ttl_hours":24,"models":["cn:deepseek*"],"note":"外包，11/5 交付","credit_limit":10}'
 # => {"ok":true,"key":"sk-xxxxxxxx...","record":{"id":"k_ab12cd34ef56","prefix":"sk-xxxxxxxx",...,"status":"active"}}
 ```
 
-`key` 字段就是明文，其余字段是记录（**不含**明文，也不含摘要）。省略 `ttl_hours` 与 `expires_at` = 永不过期；省略 `models` = 不限制模型。
+`key` 字段就是明文，其余字段是记录（**不含**明文，也不含摘要）。省略 `ttl_hours` 与 `expires_at` = 永不过期；省略 `models` = 不限制模型；省略 `credit_limit`（或填 0）= 不限额。
 
 ### 使用者怎么接
 
@@ -811,6 +812,43 @@ curl -s http://127.0.0.1:7863/panel/api/apikeys/<id>/usage -H "Authorization: Be
 
 > 更新密钥时 `price_rules` **缺省 = 不改、`[]` = 清空**——只改到期时间不会碰价目表。
 
+### 余额上限（配额，可选）
+
+给每把密钥设一个**余额上限**：累计金额花到上限即拒绝调用，充值（调高上限）后自动恢复。签发/编辑弹窗里的「余额上限」输入框就是它，**留空或填 0 = 不限额**（默认，老密钥全部属于这一类，行为与升级前完全一致）。
+
+只有一条算术：
+
+```text
+剩余 = credit_limit - billed_credit      # 列表 JSON 里同时给了 spent / remaining
+```
+
+口径与边界：
+
+- **依赖价目表**：金额由 `price_rules` 算出。**没配价目表 → 金额恒 0 → 余额永不消耗**，也就永远不会被拦。面板在「余额」列会明确提示「未配计费规则，余额不会消耗」，避免把一道不落闸的门当成闸门。
+- **充值 = 调高上限**：充值**不清空已消费额**（上限 1、已用 1 → 充值 5 后上限 6、剩余 5）。不限额的密钥**不会**被「充值」顺手变成有限额——「加额度」与「变成有限额」是两个决定。
+- **拒绝语义**：余额用尽 → **HTTP 402**，OpenAI 信封 `code=insufficient_quota`，文案 `this API key has run out of balance, please ask the administrator to top up`；`/v1/messages` 同状态码、Anthropic 信封 `error.type=invalid_request_error`（对齐 Anthropic 官方「credit balance is too low」口径，避免 SDK 当成服务端故障自动重试）。`/v1/models` 与 `/status` 也会一并拒绝——一把已停用的密钥不该还能拿模型清单。
+- **零回归**：`credit_limit` 缺省 = 0 = 不限额；老 `data/apikeys.json` 没有该字段，读进来即为不限额，升级不会让在用的密钥突然被拦。
+- **并发近似**：准入在请求前判定、消费额在响应结束后累加，所以并发打满时最多**超支一个请求**的量（不做预占/结算，避免把请求路径改复杂）。
+- **就是上限，不是预付余额**：网关没有「预付款、扣减、退款、导出账单」那一套，`credit_limit` 只决定「还能不能调」。
+
+```bash
+# 签发时设上限
+curl -s http://127.0.0.1:7863/panel/api/apikeys \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"张三","ttl_hours":24,"credit_limit":10,
+       "price_rules":[{"model":"","per_request":0.01}]}'
+
+# 充值（加增量，不是覆盖）
+curl -s http://127.0.0.1:7863/panel/api/apikeys/<id>/topup \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"amount":5}'
+
+# 改上限（0 = 取消限额；不带该字段 = 不改）
+curl -s http://127.0.0.1:7863/panel/api/apikeys/<id>/update \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"credit_limit":20}'
+```
+
 ### 管理与安全
 
 - **立即到期**：把到期时间改成「现在」，下一请求即 401（`this API key has expired...`）。
@@ -818,9 +856,9 @@ curl -s http://127.0.0.1:7863/panel/api/apikeys/<id>/usage -H "Authorization: Be
 - **删除**：彻底移除记录，适合「签错了 / 发错人了」。删除后该密钥视为不存在（`invalid_api_key`）。
 - **只存摘要**：落盘的是 `sha256(明文)` 十六进制，文件和面板响应都不含明文——**丢了只能重签**。
 - **即时生效**：面板动作直接改内存表，网关下一次请求就按新状态判定（无缓存、无 TTL 延迟）。
-- **统计**：请求数 / 输入输出 token / 缓存命中 / 金额 / 最近使用时间 / 最近来源 IP 只对 `2xx/3xx` 成功请求累加；请求路径不写磁盘（30s 后台落盘一次，停机时强制 Flush）。金额只是统计口径，**不做配额拦截**。
+- **统计**：请求数 / 输入输出 token / 缓存命中 / 金额 / 最近使用时间 / 最近来源 IP 只对 `2xx/3xx` 成功请求累加；请求路径不写磁盘（30s 后台落盘一次，停机时强制 Flush）。金额按前面「余额上限」的口径参与准入判定。
 
-> 本期**不做**配额类限制（QPS / 并发 / 每日 token 上限），**也不做余额扣减 / 拦截**：`金额` 只是统计口径，超了不会拒绝请求。需要「按额度计费并拦截」请在这之上另加一层，或改用按号分配。
+> **余额拦截已支持**（见「余额上限（配额，可选）」一节：`credit_limit` 用尽 → 402），但仍是**按累计金额**这一个维度；**不做** QPS / 并发 / 每日 token 上限这类限流，也没有预付款、结算与账单导出。
 
 ## 🔌 API 端点
 
@@ -1143,6 +1181,7 @@ sudo chown -R 10001:10001 ./auths ./data ./config.json
 | streak 端点 `activity/growth/streak` | `internal/upstream/travel.go:24`（常量）、`:139`（`GrowthStreak`） |
 | Redis 粘性镜像 7 天 TTL | `internal/redisstore/redisstore.go:21` |
 | 静态模型表含 `deepseek-v4-flash` 等 | `internal/server/handler.go:146` |
+| 余额用尽 → 402 `insufficient_quota`（Anthropic 侧 `invalid_request_error`） | `internal/apikeys/quota.go`（`Key.Exhausted` / `Store.TopUp`）、`internal/server/apiauth.go`（`authStatus` / `authErrorCode`） |
 
 ## 免责声明
 

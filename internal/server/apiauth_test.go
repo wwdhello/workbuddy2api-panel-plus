@@ -516,3 +516,130 @@ func TestTempKeyNoStoreBehavesAsBefore(t *testing.T) {
 		t.Fatalf("admin key: code=%d body=%s", adminRec.Code, adminRec.Body)
 	}
 }
+
+// TestTempKeyBalanceExhausted 余额用尽 → 402（不是 401）。
+//
+// 为什么必须是 402 而不是 401：密钥本身有效，缺的是额度。混成 401 会让客户端
+// 以为密钥失效而去重签，问题反而更糟；402 + insufficient_quota 是 OpenAI 语义里
+// 「可充值解决」的标准信号。三种协议的信封各自对齐（Anthropic 用
+// invalid_request_error，其官方对余额不足也是这个 type）。
+func TestTempKeyBalanceExhausted(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	// sseOK 的用量是 1 输入 / 1 输出，按下面的价目表正好每次 3.5 元；
+	// 上限设成 3.5 即「调用一次后刚好用尽」，不用等第二次才断言。
+	k, plain, err := store.CreateWith(apikeys.Spec{
+		Name: "限额",
+		PriceRules: []apikeys.PriceRule{{
+			Model: "cn:glm-5.2", PromptPer1M: 2_000_000, CompletionPer1M: 1_000_000, PerRequest: 0.5,
+		}},
+		CreditLimit: 3.5,
+	})
+	if err != nil {
+		t.Fatalf("CreateWith: %v", err)
+	}
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := tempKeyTestHandler(t, store, up, Config{AnthropicDefaultModel: "glm-5.2"})
+
+	chat := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 第一次：额度够 → 正常放行，账上花掉 3.5。
+	if rec := chat(); rec.Code != http.StatusOK {
+		t.Fatalf("first call: code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got, _ := store.Get(k.ID); !got.Exhausted() {
+		t.Fatalf("key should be exhausted after spending the whole limit: %+v", got)
+	}
+
+	// 第二次：余额为 0 → 402 insufficient_quota，且文案指向「找管理员充值」。
+	rec := chat()
+	if rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("exhausted key: code=%d want 402 body=%s", rec.Code, rec.Body)
+	}
+	code, msg, _ := openAIErrEnvelope(t, rec.Body.Bytes())
+	if code != "insufficient_quota" || !strings.Contains(msg, "balance") {
+		t.Errorf("exhausted key: code=%q msg=%q", code, msg)
+	}
+	// 被拒的请求不该再记账（否则余额会一直往下走、充值后也对不上）。
+	if got, _ := store.Get(k.ID); got.Requests != 1 {
+		t.Errorf("rejected request must not be billed: Requests=%d want 1", got.Requests)
+	}
+
+	// Anthropic 原生端点（x-api-key）：同样 402，但信封是 Anthropic 形态，
+	// 且 error.type 必须是 invalid_request_error（402 若落到 api_error，
+	// SDK 会当成服务端故障自动重试，而余额问题重试一万次也不会变好）。
+	msgReq := httptest.NewRequest("POST", "/v1/messages",
+		strings.NewReader(`{"model":"claude-3-5-sonnet","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	msgReq.Header.Set("x-api-key", plain)
+	msgRec := httptest.NewRecorder()
+	h.ServeHTTP(msgRec, msgReq)
+	if msgRec.Code != http.StatusPaymentRequired {
+		t.Fatalf("/v1/messages: code=%d want 402 body=%s", msgRec.Code, msgRec.Body)
+	}
+	if typ, m := anthropicErrEnvelope(t, msgRec.Body.Bytes()); typ != "invalid_request_error" || !strings.Contains(m, "balance") {
+		t.Errorf("/v1/messages: type=%q msg=%q", typ, m)
+	}
+
+	// /v1/models 也一并拒绝：一把已停用的密钥不该还能拿模型清单，否则使用者会
+	// 以为只是某个模型不可用，继续换模型重试。
+	modelsReq := httptest.NewRequest("GET", "/v1/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+plain)
+	modelsRec := httptest.NewRecorder()
+	h.ServeHTTP(modelsRec, modelsReq)
+	if modelsRec.Code != http.StatusPaymentRequired {
+		t.Fatalf("/v1/models with exhausted key: code=%d want 402 body=%s", modelsRec.Code, modelsRec.Body)
+	}
+
+	// 充值后立即恢复（同一 store，无需重启）：加 3.5 → 上限 7，已用 3.5，还剩 3.5。
+	if err := store.TopUp(k.ID, 3.5); err != nil {
+		t.Fatalf("TopUp: %v", err)
+	}
+	if rec := chat(); rec.Code != http.StatusOK {
+		t.Fatalf("after topup: code=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// 管理员密钥不受任何临时 SK 余额影响（鉴权层先认管理员密钥）。
+	adminReq := httptest.NewRequest("GET", "/v1/models", nil)
+	adminReq.Header.Set("Authorization", "Bearer secret")
+	adminRec := httptest.NewRecorder()
+	h.ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin key should be unaffected: code=%d body=%s", adminRec.Code, adminRec.Body)
+	}
+}
+
+// TestTempKeyUnlimitedNeverBlocked 没设上限（credit_limit 缺省 0）的密钥，即使
+// 已经消费了远超一个「看起来像上限」的金额，也永远不会被 402 拦下——这是老数据
+// 的零回归底线。
+func TestTempKeyUnlimitedNeverBlocked(t *testing.T) {
+	resetModelsCache(t)
+	store := newTempKeyStore(t)
+	k, plain := issueTempKeyWithRules(t, store, []apikeys.PriceRule{{Model: "", PerRequest: 1}})
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	h := tempKeyTestHandler(t, store, up, Config{})
+
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unlimited key call %d: code=%d body=%s", i, rec.Code, rec.Body)
+		}
+	}
+	got, _ := store.Get(k.ID)
+	if got.CreditLimit != 0 || got.Exhausted() {
+		t.Fatalf("unlimited key must stay unlimited: %+v", got)
+	}
+	if got.BilledCredit < 3 {
+		t.Fatalf("billing should still accumulate without a limit: %v", got.BilledCredit)
+	}
+}

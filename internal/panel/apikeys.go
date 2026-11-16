@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,7 +46,12 @@ func (v apiKeyView) MarshalJSON() ([]byte, error) {
 		"prompt_tokens":     v.PromptTokens,
 		"completion_tokens": v.CompletionTokens,
 		"billed_credit":     v.BilledCredit,
-		"status":            v.Status,
+		"credit_limit":      v.CreditLimit,
+		// spent 与 billed_credit 是同一个数（按自定价累计的已消费额），另起一个
+		// 名字只为让前端「余额」列读起来自洽：余额 = credit_limit - spent。
+		"spent":     v.BilledCredit,
+		"remaining": remainingOrNil(v.Key),
+		"status":    v.Status,
 	}
 	if !v.ExpiresAt.IsZero() {
 		m["expires_at"] = v.ExpiresAt
@@ -71,6 +77,35 @@ func (v apiKeyView) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m)
 }
 
+// newAPIKeyView 组装列表行：把「此刻」的状态算出来，并在密钥本身可用的情况下
+// 额外区分出「余额用尽」。
+//
+// 为什么把 exhausted 做进 status 而不是让前端自己算：状态筛选下拉、状态徽标、
+// 「是否还能调用」三处判断必须同源；前端各自拿 remaining 比 0，迟早出现
+// 「筛『已用尽』能筛出来、徽标却写着生效中」这种自相矛盾的界面。
+// 已过期/已撤销的密钥保持原状态——那才是使用者第一个会撞到的原因。
+func newAPIKeyView(k apikeys.Key, now time.Time) apiKeyView {
+	st := k.Status(now)
+	if st == "active" && k.Exhausted() {
+		st = "exhausted"
+	}
+	return apiKeyView{Key: k, Status: st}
+}
+
+// remainingOrNil 剩余额度：不限额返回 nil（JSON 里是 "remaining":null），
+// 前端据此显示「不限额」。
+//
+// 为什么不直接给一个巨大数字或 -1：两者都会被前端当成真实额度画进进度条，
+// 而「有没有额度」与「额度是多少」是两个判断。显式给 null 而不是省掉这个键，
+// 也让前端只需 `remaining == null` 一处判断，不必区分「字段没来」与「不限额」。
+func remainingOrNil(k apikeys.Key) *float64 {
+	if k.Unlimited() {
+		return nil
+	}
+	v := k.Remaining()
+	return &v
+}
+
 // apiKeys 列表（含一次性明文之外的元数据）。store 未注入 → 501，
 // 让前端明确「本实例没开这个功能」，而不是显示一个永远空着的表。
 func (p *Panel) apiKeys(w http.ResponseWriter, r *http.Request) {
@@ -82,14 +117,18 @@ func (p *Panel) apiKeys(w http.ResponseWriter, r *http.Request) {
 	keys := p.cfg.TempKeys.List()
 	out := make([]apiKeyView, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, apiKeyView{Key: k, Status: k.Status(now)})
+		out = append(out, newAPIKeyView(k, now))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"keys": out})
 }
 
 // apiKeyCreate 签发一把新密钥。请求体：
 //
-//	{"name":"张三","ttl_hours":24,"models":["cn:deepseek*"],"note":"外包"}
+//	{"name":"张三","ttl_hours":24,"models":["cn:deepseek*"],"note":"外包","credit_limit":10}
+//
+// credit_limit（可选）是该密钥的**余额上限**：累计金额达到它后拒绝调用；
+// 缺省/0 = 不限额。金额单位与 price_rules 同口径（管理员自定）。
+// 注意：没有 price_rules 时金额恒为 0，余额永远不会消耗（面板会提示）。
 //
 // ttl_hours > 0 = 相对到期；ttl_hours 缺省/0 = 永不过期；
 // expires_at（RFC3339）优先于 ttl_hours（前端「自定义时间」用）。
@@ -100,12 +139,13 @@ func (p *Panel) apiKeyCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name       string              `json:"name"`
-		TTLHours   float64             `json:"ttl_hours"`
-		ExpiresAt  string              `json:"expires_at"`
-		Models     []string            `json:"models"`
-		Note       string              `json:"note"`
-		PriceRules []apikeys.PriceRule `json:"price_rules"`
+		Name        string              `json:"name"`
+		TTLHours    float64             `json:"ttl_hours"`
+		ExpiresAt   string              `json:"expires_at"`
+		Models      []string            `json:"models"`
+		Note        string              `json:"note"`
+		PriceRules  []apikeys.PriceRule `json:"price_rules"`
+		CreditLimit float64             `json:"credit_limit"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -123,19 +163,27 @@ func (p *Panel) apiKeyCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	key, plain, err := p.cfg.TempKeys.CreateWithRules(req.Name, ttl, req.Models, req.Note, req.PriceRules)
+	key, plain, err := p.cfg.TempKeys.CreateWith(apikeys.Spec{
+		Name:        req.Name,
+		TTL:         ttl,
+		Models:      req.Models,
+		Note:        req.Note,
+		PriceRules:  req.PriceRules,
+		CreditLimit: req.CreditLimit,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "create api key: "+err.Error())
 		return
 	}
 	// 白名单以「规范化后的结果」为准回填：前端拿到什么就展示什么，
 	// 不会出现「输入了 3 条、实际存了 2 条（去重）」的错位。
-	log.Printf("panel: 签发临时 SK id=%s name=%q models=%v expires=%s rules=%s",
-		key.ID, key.Name, key.Models, fmtExpiry(key.ExpiresAt), apikeys.DescribePriceRules(key.PriceRules))
+	log.Printf("panel: 签发临时 SK id=%s name=%q models=%v expires=%s rules=%s limit=%s",
+		key.ID, key.Name, key.Models, fmtExpiry(key.ExpiresAt), apikeys.DescribePriceRules(key.PriceRules),
+		fmtLimit(key.CreditLimit))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"key":    plain,
-		"record": apiKeyView{Key: key, Status: key.Status(time.Now())},
+		"record": newAPIKeyView(key, time.Now()),
 	})
 }
 
@@ -163,6 +211,7 @@ func (p *Panel) apiKeyDelete(w http.ResponseWriter, r *http.Request) {
 // 请求体与 Create 同构，只处理出现过的字段：
 //   - 带 "expires_at"（可空串 = 永不过期）→ 改到期；
 //   - 带 "models"（[] 或 null → 取消限制）→ 改白名单；
+//   - 带 "credit_limit"（0 → 取消限额）→ 改余额上限；
 //   - 带 "name"/"note" 非空 → 改展示信息。
 func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.TempKeys == nil {
@@ -181,6 +230,10 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt  *string              `json:"expires_at"`
 		TTLHours   float64              `json:"ttl_hours"`
 		PriceRules *[]apikeys.PriceRule `json:"price_rules"`
+		// CreditLimit 指针：与 price_rules 同样的「缺省 = 不改」语义。
+		// 用值类型会让「只改到期时间」的请求把上限静默清成 0（= 取消限额），
+		// 而这种事故只在「下个月发现超支」时才暴露。
+		CreditLimit *float64 `json:"credit_limit"`
 	}
 	if !decodeJSONBody(w, r, &req) {
 		return
@@ -216,6 +269,13 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 		log.Printf("panel: 临时 SK 改计费规则 id=%s rules=%s", id,
 			apikeys.DescribePriceRules(apikeys.NormalizePriceRules(*req.PriceRules)))
 	}
+	if req.CreditLimit != nil {
+		if err := p.cfg.TempKeys.SetCreditLimit(id, *req.CreditLimit); err != nil {
+			writeKeyErr(w, err)
+			return
+		}
+		log.Printf("panel: 临时 SK 改余额上限 id=%s limit=%s", id, fmtLimit(*req.CreditLimit))
+	}
 	if strings.TrimSpace(req.Name) != "" || strings.TrimSpace(req.Note) != "" {
 		if err := p.cfg.TempKeys.SetMeta(id, req.Name, req.Note); err != nil {
 			writeKeyErr(w, err)
@@ -225,7 +285,40 @@ func (p *Panel) apiKeyUpdate(w http.ResponseWriter, r *http.Request) {
 	key, _ := p.cfg.TempKeys.Get(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
-		"record": apiKeyView{Key: key, Status: key.Status(time.Now())},
+		"record": newAPIKeyView(key, time.Now()),
+	})
+}
+
+// apiKeyTopUp 给密钥加额度（POST {"amount":10}）。
+//
+// 与「改余额上限」分开成一个动作，是因为它们在面板上是两种意图：
+// 编辑弹窗里填的是「总共多少」，而「充值」是「在现有基础上再加多少」。
+// 后者若也走覆盖式写入，管理员得先心算「已用 + 要加的」再填进去，算错就是超发。
+func (p *Panel) apiKeyTopUp(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.TempKeys == nil {
+		writeErr(w, http.StatusNotImplemented, "api key management is not enabled")
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Amount float64 `json:"amount"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if !(req.Amount > 0) {
+		writeErr(w, http.StatusBadRequest, "amount must be greater than 0")
+		return
+	}
+	if err := p.cfg.TempKeys.TopUp(id, req.Amount); err != nil {
+		writeKeyErr(w, err)
+		return
+	}
+	key, _ := p.cfg.TempKeys.Get(id)
+	log.Printf("panel: 临时 SK 充值 id=%s amount=%s limit=%s", id, fmtLimit(req.Amount), fmtLimit(key.CreditLimit))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"record": newAPIKeyView(key, time.Now()),
 	})
 }
 
@@ -327,6 +420,14 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
+}
+
+// fmtLimit 日志用的额度格式（0 = 不限额）。
+func fmtLimit(v float64) string {
+	if !(v > 0) {
+		return "unlimited"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 // fmtExpiry 日志用的到期时间格式（零值 = 永不过期）。

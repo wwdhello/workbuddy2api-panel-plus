@@ -44,6 +44,8 @@ var (
 	ErrExpired = errors.New("api key expired")
 	// ErrRevoked 密钥已被管理员撤销。
 	ErrRevoked = errors.New("api key revoked")
+	// ErrExhausted 密钥的余额已耗尽（配额用尽，需管理员调高上限）。
+	ErrExhausted = errors.New("api key balance exhausted")
 )
 
 // Key 一把临时 SK 的元数据（不含明文，明文只在创建时返回一次）。
@@ -70,7 +72,15 @@ type Key struct {
 	// 改规则不影响已累计的历史金额（金额在每次请求写入时算好，见 billing.go）。
 	PriceRules []PriceRule `json:"price_rules,omitempty"`
 
-	// 使用统计（面板展示 + 计费累计，不做配额）。
+	// CreditLimit 余额上限（配额）：>0 时，累计消费 BilledCredit 达到该值后
+	// 本密钥拒绝调用；0 = 不限额（默认，老数据零回归）。
+	//
+	// 与 BilledCredit 的关系只有一条：剩余 = CreditLimit - BilledCredit。
+	// 因此「充值」在面板上表现为把这个上限调高（已消费额不动），而不是往账上
+	// 再记一笔——一套算术，不会出现「余额」与「已消费」互相矛盾的两组数字。
+	CreditLimit float64 `json:"credit_limit,omitempty"`
+
+	// 使用统计（面板展示 + 计费累计）。
 	LastUsedAt       time.Time `json:"last_used_at,omitempty"`
 	LastIP           string    `json:"last_ip,omitempty"`
 	Requests         int64     `json:"requests"`
@@ -279,16 +289,34 @@ func (s *Store) Stop() {
 	_ = s.Flush()
 }
 
+// Spec 是签发一把密钥所需的全部参数。
+//
+// 用具名结构而不是继续往 Create 上加位置参数：字段一多，调用处就是一串裸值，
+// 谁在第 5 个位置传了什么得回头数一遍，加字段时每个调用点都要改一遍。
+type Spec struct {
+	Name        string
+	TTL         time.Duration // <= 0 = 永不过期
+	Models      []string      // nil/空 = 不限制模型
+	Note        string
+	PriceRules  []PriceRule // 空 = 不计费（只统计用量）
+	CreditLimit float64     // <= 0 = 不限额
+}
+
 // Create 签一把新 SK，返回元数据与**明文**（明文只此一次，不落盘）。
 // ttl <= 0 表示永不过期；models 为 nil/空表示不限制模型；不带计费规则。
 func (s *Store) Create(name string, ttl time.Duration, models []string, note string) (Key, string, error) {
-	return s.CreateWithRules(name, ttl, models, note, nil)
+	return s.CreateWith(Spec{Name: name, TTL: ttl, Models: models, Note: note})
 }
 
 // CreateWithRules 同 Create，另外带上计费规则（rules 为空 = 不计费）。
-// 规则与密钥同一次落盘写入，避免「先签发成功、再设规则失败」留下半截状态。
 func (s *Store) CreateWithRules(name string, ttl time.Duration, models []string, note string, rules []PriceRule) (Key, string, error) {
-	name = strings.TrimSpace(name)
+	return s.CreateWith(Spec{Name: name, TTL: ttl, Models: models, Note: note, PriceRules: rules})
+}
+
+// CreateWith 按 Spec 签发。白名单 / 规则 / 余额上限与密钥**同一次落盘写入**，
+// 避免「先签发成功、再设规则失败」留下半截状态。
+func (s *Store) CreateWith(spec Spec) (Key, string, error) {
+	name := strings.TrimSpace(spec.Name)
 	if name == "" {
 		name = "临时密钥"
 	}
@@ -303,13 +331,15 @@ func (s *Store) CreateWithRules(name string, ttl time.Duration, models []string,
 		Name:       name,
 		Prefix:     prefixOf(plain),
 		Hash:       Hash(plain),
-		Note:       strings.TrimSpace(note),
+		Note:       strings.TrimSpace(spec.Note),
 		CreatedAt:  now,
-		Models:     normalizeModels(models),
-		PriceRules: NormalizePriceRules(rules),
+		Models:     normalizeModels(spec.Models),
+		PriceRules: NormalizePriceRules(spec.PriceRules),
+		// 余额上限：<=0 / NaN 一律归 0（= 不限额）；负数在配额上没有合法含义。
+		CreditLimit: normalizeCreditLimit(spec.CreditLimit),
 	}
-	if ttl > 0 {
-		k.ExpiresAt = now.Add(ttl)
+	if spec.TTL > 0 {
+		k.ExpiresAt = now.Add(spec.TTL)
 	}
 
 	s.mu.Lock()
