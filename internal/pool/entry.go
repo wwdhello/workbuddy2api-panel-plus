@@ -532,6 +532,12 @@ const sessionDeadThreshold = 3
 // sessionDeadReason 12153 判定为 session 死亡时的持久化 reason。
 const sessionDeadReason = "12153 session dead"
 
+// sessionRevokedReason 上游边缘层（APISIX）401 吊销页判定为 session 死亡时的持久化
+// reason。与 sessionDeadReason 分开：同样是「需人工重登」，但成因不同——
+// 12153 是应用层判死（RT/会话在业务侧失效），401 吊销页是边缘层直接拒绝凭证
+// （多为上游批量回收会话）。运维看到 reason 就能区分该不该怀疑自己的部署。
+const sessionRevokedReason = "upstream 401 session revoked (re-login required)"
+
 // SessionDeadThreshold 暴露连续 12153 的禁用阈值（供 scheduler 日志/运维文档引用）。
 func SessionDeadThreshold() int { return sessionDeadThreshold }
 

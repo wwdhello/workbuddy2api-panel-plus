@@ -12,6 +12,7 @@ package panel
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -545,6 +547,9 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		if upstream.IsAlreadyCheckin(err) {
 			p.cfg.Pool.NoteCheckinDone(uid)
 			checkinDone = true
+		} else {
+			// 签到撞上「会话被吊销 / 12153」也是账号已死的证据，同样入账。
+			p.noteSessionGone(uid, a.Nickname, err)
 		}
 	} else {
 		p.cfg.Pool.NoteCheckinDone(uid)
@@ -560,6 +565,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	remain, total, expiring, earliestAt, earliestRemaining, err := p.cfg.Upstream.UserResourceDetailedWithExpiry(a, p.expiringSoonWindow())
 	if err != nil {
 		resp["balance_error"] = err.Error()
+		p.noteSessionGone(uid, a.Nickname, err)
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -569,6 +575,27 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	resp["credits_total"] = total
 	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// noteSessionGone 把上游「会话已失效」类错误（12153 应用层判死 / 401 吊销页边缘层
+// 拒绝）按连续计数入账。面板的单号操作（余额刷新、签到）此前只回一句错误文本，
+// 账号是否已死完全不入账——用户看到「查询失败」也不知道该不该重登，号却还在池里
+// 被继续选中。与 chat / keepalive / 余额刷新同口径：连续 sessionDeadThreshold 次才禁用。
+func (p *Panel) noteSessionGone(uid, nick string, err error) {
+	var ue *upstream.Error
+	if !errors.As(err, &ue) {
+		return
+	}
+	switch ue.Kind {
+	case upstream.ErrSessionDead:
+		if p.cfg.Pool.NoteSessionDead(uid) {
+			log.Printf("panel: %s 连续 %d 次 12153 session dead — 禁用", logfmt.Label(uid, nick), pool.SessionDeadThreshold())
+		}
+	case upstream.ErrSessionRevoked:
+		if p.cfg.Pool.NoteSessionRevoked(uid) {
+			log.Printf("panel: %s 连续 %d 次上游 401 吊销 — 禁用（需重登）", logfmt.Label(uid, nick), pool.SessionDeadThreshold())
+		}
+	}
 }
 
 // accountBalance 单号余额刷新：更新余额与到期快照，不触碰冷却状态。
@@ -581,6 +608,10 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	remain, total, expiring, earliestAt, earliestRemaining, err := p.cfg.Upstream.UserResourceDetailedWithExpiry(a, p.expiringSoonWindow())
 	if err != nil {
+		// 余额查询撞上「会话被上游吊销 / 12153」时，单号刷新同样入账（连续计数）——
+		// 否则面板上只显示一行「查询失败：upstream client (http 401)…」，账号却仍
+		// 留在池里被选中，直到某次 chat 才发现它早已不可用。
+		p.noteSessionGone(uid, a.Nickname, err)
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
 		return
 	}

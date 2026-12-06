@@ -590,9 +590,18 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+			if errors.As(err, &ue) && !st.Disabled {
+				// 12153（应用层判死）与 401 吊销页（边缘层拒绝）共用同一连续计数：
+				// 处置相同（都需重登），共用计数才不会出现「两种死法各 2 次永不判死」。
+				switch ue.Kind {
+				case upstream.ErrSessionDead:
+					if s.cfg.Pool.NoteSessionDead(st.UID) {
+						log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+					}
+				case upstream.ErrSessionRevoked:
+					if s.cfg.Pool.NoteSessionRevoked(st.UID) {
+						log.Printf("keepalive %s: 连续 %d 次上游 401 吊销 — 禁用（需重登）", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+					}
 				}
 			}
 			continue
@@ -628,7 +637,24 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			defer wg.Done()
 			remain, total, expiring, earliestAt, earliestRemaining, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
 			if err != nil {
+				// 余额查询失败此前**只打一行日志**就 return：面板上表现为「查询失败：
+				// upstream client (http 401)…」，而吊销/12153 是**账号已不可用**的终态
+				// 信号，不入账就意味着这个死号会继续留在池里被选中，直到下次 chat
+				// 才被发现。这里与 chat / keepalive 同口径入账（连续计数，不一次判死）。
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				var ue *upstream.Error
+				if errors.As(err, &ue) {
+					switch ue.Kind {
+					case upstream.ErrSessionDead:
+						if s.cfg.Pool.NoteSessionDead(uid) {
+							log.Printf("balance %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(uid, a.Nickname), pool.SessionDeadThreshold())
+						}
+					case upstream.ErrSessionRevoked:
+						if s.cfg.Pool.NoteSessionRevoked(uid) {
+							log.Printf("balance %s: 连续 %d 次上游 401 吊销 — 禁用（需重登）", logfmt.Label(uid, a.Nickname), pool.SessionDeadThreshold())
+						}
+					}
+				}
 				return
 			}
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)

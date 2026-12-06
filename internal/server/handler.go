@@ -918,9 +918,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
+				switch {
+				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead:
+					// 与 keepalive / chat 错误路径同口径：连续计数，不一次判死。
+					// refresh 撞 12153 有多种临时成因（上游闪断、跨进程 RT 竞态），一次
+					// 就永久 Disable 会误杀健康号（P0-1：13 个 disabled 号全是误判）。
+					if h.cfg.Pool.NoteSessionDead(acct.UID) {
+						log.Printf("WARN: [server] chat refresh acct=%s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(acct.UID, acct.Nickname), pool.SessionDeadThreshold())
+					}
+				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionRevoked:
+					if h.cfg.Pool.NoteSessionRevoked(acct.UID) {
+						log.Printf("WARN: [server] chat refresh acct=%s: 连续 %d 次上游 401 吊销 — 禁用（需重登）", logfmt.Label(acct.UID, acct.Nickname), pool.SessionDeadThreshold())
+					}
+				default:
 					h.cfg.Pool.NoteError(acct.UID)
 				}
 				fail(acct.UID)
@@ -1439,7 +1449,10 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 //     起 · softStreak 指数、封顶 soft_rate_max 的既有 CooldownSoftRate 有界退避。
 //     基数经 jitterDur 抖动（防多账号同相位冷却到期再聚团）。
 //   - ErrNotFound → Cooldown(CoolSoft, notFoundCooldown 固定 60s)：短冷却防雪崩。
-//   - ErrSessionDead → Disable：session 死亡，永久禁用（需人工重登）。
+//   - ErrSessionDead / ErrSessionRevoked → 连续计数（NoteSessionDead /
+//     NoteSessionRevoked，共用 sessionDeadFails），连续 sessionDeadThreshold 次才
+//     Disable：session 死亡需人工重登，但单次判定（body 关键词 / 单个响应头）可能
+//     误杀健康号，故不一次定死。
 //   - ErrContentBlocked → 不罚账号；passthrough 首遇触发降级重试，最终仍拦则回 400。
 //   - ErrBadParams → 不罚账号，且与 ErrPromptTooLong/ErrImageInvalid 同待遇：
 //     调用方在轮转循环内即刻 400 透传原文终止（换号必然同样失败）。
@@ -1504,7 +1517,21 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
-		h.cfg.Pool.Disable(uid, "12153 session dead")
+		// 12153：这里走**连续计数**而非立即 Disable——chat 路径此前一次即禁用，
+		// 而 keepalive 早已改成连续 3 次（见 Pool.NoteSessionDead 注释：一次 12153
+		// 可能是网络抖动/refresh 竞态误判）。两条路径口径必须一致，否则同一个号
+		// 「保活时被容忍、请求时被秒杀」，运维无法预期账号生死。
+		if h.cfg.Pool.NoteSessionDead(uid) {
+			log.Printf("WARN: [server] acct=%s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(uid, ""), pool.SessionDeadThreshold())
+		}
+	case upstream.ErrSessionRevoked:
+		// APISIX 边缘层吊销页（401 + WWW-Authenticate: error=invalid_token）。与 12153
+		// 同处置同阈值（共用连续计数），只换 reason 供运维区分死法。
+		// 不立即 Disable 的理由同上：判定依赖单个响应头，误判成本（永久杀健康号）
+		// 远高于多试两次的成本。
+		if h.cfg.Pool.NoteSessionRevoked(uid) {
+			log.Printf("WARN: [server] acct=%s: 连续 %d 次上游 401 吊销 — 禁用（需重登）", logfmt.Label(uid, ""), pool.SessionDeadThreshold())
+		}
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。

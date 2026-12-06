@@ -811,21 +811,104 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 	}
 }
 
-func TestChatSessionDeadDisables(t *testing.T) {
+// TestChatSessionDeadNeedsConsecutiveHits 12153 在 chat 路径走**连续计数**（与 keepalive
+// 同口径）：单次 12153 不禁用（可能是一次抖动/竞态误判），连续 3 次才判死。
+func TestChatSessionDeadNeedsConsecutiveHits(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
 	})
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up})
-	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 503 {
-		t.Errorf("code=%d", rec.Code)
+	send := func() int {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
 	}
+	if code := send(); code != 503 {
+		t.Errorf("code=%d want 503", code)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("第 1 次 12153 不应禁用（防误杀健康号）: %+v", st)
+	}
+	send()
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("第 2 次 12153 不应禁用: %+v", st)
+	}
+	send()
 	st, _ := p.Status("u1")
 	if !st.Disabled {
-		t.Errorf("account should be disabled: %+v", st)
+		t.Fatalf("连续 3 次 12153 应禁用: %+v", st)
+	}
+	if st.DisabledReason != "12153 session dead" {
+		t.Errorf("disabled_reason=%q want 12153 session dead", st.DisabledReason)
+	}
+}
+
+// TestChatSessionRevokedNeedsConsecutiveHits APISIX 吊销页（401 + WWW-Authenticate:
+// error=invalid_token）在 chat 路径必须被识别并走同一连续计数——此前它落 ErrClient，
+// 账号既不被处理又继续被选中（运维只看到「查询失败：upstream client (http 401)」）。
+func TestChatSessionRevokedNeedsConsecutiveHits(t *testing.T) {
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 401,
+				Header: http.Header{
+					"Content-Type":     {"text/html"},
+					"Www-Authenticate": {`Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"`},
+				},
+				Body: io.NopCloser(strings.NewReader(`<html><head><title>401 Authorization Required</title></head><body><h1>401 Authorization Required</h1><hr><center>openresty</center></body></html>`)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	send := func() {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	send()
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("第 1 次吊销不应禁用: %+v", st)
+	}
+	send()
+	send()
+	st, _ := p.Status("u1")
+	if !st.Disabled {
+		t.Fatalf("连续 3 次吊销应禁用: %+v", st)
+	}
+	if !strings.Contains(st.DisabledReason, "revoked") {
+		t.Errorf("disabled_reason=%q 应标明 revoked（与 12153 区分死法）", st.DisabledReason)
+	}
+}
+
+// TestChatProxy401DoesNotDisable 反向保护：代理/网关 401（无 Bearer error=invalid_token）
+// 不得被当成「会话被吊销」，否则真实网络故障会伪装成登录问题并误罚健康号。
+func TestChatProxy401DoesNotDisable(t *testing.T) {
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 401,
+				Header: http.Header{
+					"Content-Type":     {"text/html"},
+					"Www-Authenticate": {`Basic realm="nginx"`},
+				},
+				Body: io.NopCloser(strings.NewReader(`401 Unauthorized`)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	if st, _ := p.Status("u1"); st.Disabled {
+		t.Fatalf("代理 401 不应禁用账号: %+v", st)
 	}
 }
 

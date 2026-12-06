@@ -57,6 +57,11 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
+	case ErrSessionRevoked:
+		// 与 ErrSessionDead 同动作（等重登），措辞点明「上游吊销了会话」——
+		// 这类 401 来自边缘层（APISIX）而非应用层，用户看到 401 往往误以为是网关
+		// 自己的鉴权失败，hint 里直接给出"重登该账号"的可执行指向。
+		return "upstream revoked this account's session (401 invalid_token); re-login required"
 	case ErrHardCredit:
 		return "account credits exhausted at upstream; waiting for daily check-in to restore"
 	case ErrModelBlocked:

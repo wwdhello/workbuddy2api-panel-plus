@@ -30,6 +30,21 @@ func (p *Pool) Disable(uid, reason string) {
 // 即使账号已 disabled，计数仍累计并返回 false 前 N-1 次——但 keepalive 会跳过
 // disabled 号，实际只有「已 disabled 后复活且计数未清」这类场景才会走到这里。
 func (p *Pool) NoteSessionDead(uid string) bool {
+	return p.noteSessionGone(uid, sessionDeadReason)
+}
+
+// NoteSessionRevoked 记录一次「上游边缘层吊销会话」（ErrSessionRevoked：HTTP 401 +
+// WWW-Authenticate: error=invalid_token）。与 NoteSessionDead **共用同一计数器与阈值**
+// ——两者处置完全一致（都需人工重登），共用计数才能让「12153 一次 + 吊销两次」也算
+// 连续 3 次而死；单独计数会出现「两种死法各 2 次、账号永不死」的漏判。
+// 区别只在达阈值时写入的 reason（sessionRevokedReason），供运维区分死法。
+func (p *Pool) NoteSessionRevoked(uid string) bool {
+	return p.noteSessionGone(uid, sessionRevokedReason)
+}
+
+// noteSessionGone 是 NoteSessionDead / NoteSessionRevoked 的共用实现：连续计数 +1，
+// 达到 sessionDeadThreshold 才禁用（reason 由调用方给定）。返回 true = 本次已禁用。
+func (p *Pool) noteSessionGone(uid, reason string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -41,7 +56,7 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 		return false
 	}
 	e.sessionDeadFails = 0
-	p.disableLocked(e, sessionDeadReason)
+	p.disableLocked(e, reason)
 	return true
 }
 

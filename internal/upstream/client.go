@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -41,6 +42,7 @@ const (
 	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
 	ErrPromptTooLong                 // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrSessionRevoked                // 401 + WWW-Authenticate: invalid_token/expired_token（APISIX 吊销页）→ 需重登
 	ErrClient                        // 其他 4xx / 业务错误
 )
 
@@ -68,6 +70,8 @@ func (k ErrKind) String() string {
 		return "prompt_too_long"
 	case ErrImageInvalid:
 		return "image_invalid"
+	case ErrSessionRevoked:
+		return "session_revoked"
 	case ErrAccountFault:
 		return "account_fault"
 	case ErrClient:
@@ -121,6 +125,59 @@ var softRateMarkers = []string{
 }
 
 var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
+
+// revokedAuthErrors WWW-Authenticate 里代表「凭证被上游判无效」的错误码（大小写不敏感）。
+//
+// 上游 APISIX 在**会话被吊销**时返回的是一张通用 401 网页，正文里没有任何
+// login/oauth/signin 特征词，也不含 12153 —— 因此 sessionDeadMarkers（精确词）永不
+// 命中，长期被误归为 ErrClient「未知 4xx」，运维只能看到「查询失败」而分不清是
+// 「该重登」还是「该查网络」。真正的判据在响应头里：
+//
+//	HTTP/1.1 401 Authorization Required
+//	WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
+//	                  error_description="Session has been revoked, please login again"
+//	Server: APISIX/3.9.1
+//
+// 只收这两个码（invalid_token / expired_token），刻意不放宽边界：代理 401、WAF 403、
+// 网关 5xx 网页**没有**这个头，必须仍按「可能是代理/网关拦截」处理——
+// 真的网络故障不能被掩盖成登录问题（宁漏判吊销，也不误罚健康号）。
+var revokedAuthErrors = []string{"invalid_token", "expired_token"}
+
+// revokedAuthRe 从 WWW-Authenticate 头里抽出 error 参数值（允许 `error=x`、
+// `error="x"`、`error = "x"` 三种写法）。用正则而非子串 Contains：子串匹配会被
+// `error_description=...invalid_token...` 之类参数名/文案误命中，也会把
+// `error=invalid_token_expired` 当成 invalid_token。
+var revokedAuthRe = regexp.MustCompile(`error\s*=\s*"?([a-z_]+)`)
+
+// IsSessionRevoked 报告 401 响应是否为「上游明确吊销会话」形态：
+// HTTP 401 且 WWW-Authenticate 头携带 Bearer + error=invalid_token/expired_token。
+//
+// 与 ErrSessionDead（body 含 12153 / Offline user session not found）的区别：两者**处置
+// 相同**（都需人工重登），但死法标签不同，便于运维区分「应用层判死（12153）」与
+// 「边缘层吊销（APISIX 401）」。header 缺失/无 Bearer/错误码不在白名单 → false。
+func IsSessionRevoked(status int, h http.Header) bool {
+	if status != http.StatusUnauthorized || h == nil {
+		return false
+	}
+	raw := h.Get("WWW-Authenticate")
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if !strings.Contains(lower, "bearer") {
+		return false
+	}
+	m := revokedAuthRe.FindStringSubmatch(lower)
+	if m == nil {
+		return false
+	}
+	for _, code := range revokedAuthErrors {
+		if m[1] == code {
+			return true
+		}
+	}
+	return false
+}
 
 // accountFaultMarkers 账号级授权/配额故障关键词（大小写不敏感子串匹配）。
 //
@@ -681,6 +738,15 @@ type Client struct {
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
 	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
 	GlobalEnabled bool
+
+	// refreshMu/refreshInFlight 同账号 refresh 单飞（按 UID 分桶）：同一时刻只允许
+	// 一个 refresh 在途，其余调用等待并复用首个结果。上游对 refreshToken 反重放，
+	// 并发第二发会带着已被消费的 RT 撞 12153 并整链作废（账号从此恒 401，只能人工
+	// 重登）。单飞在这里是**保号手段**，不只是省流量。
+	// 触发并发刷新的入口实测有三个：scheduler keepalive（无条件全量 rotate）、
+	// handler 临近过期刷新（NeedsRefresh）、cmd/signin（另一个进程）。
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*refreshFlight
 }
 
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：真正禁 h2 /
@@ -872,6 +938,12 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
+		// header 优先于 body：APISIX 吊销页的 body 是通用 401 网页（无 12153、无
+		// login/oauth 特征词），Classify 只会落到 ErrClient「未知 4xx」；真正的判据
+		// 在 WWW-Authenticate 头里（error=invalid_token）。见 IsSessionRevoked。
+		if IsSessionRevoked(resp.StatusCode, resp.Header) {
+			kind = ErrSessionRevoked
+		}
 		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 	}
 	var env apiEnvelope
@@ -901,13 +973,96 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
 // 调用方负责 SaveAtomic。
 //
-// 并发安全模型（两段式，缩小持锁窗口）：
-//   - 锁内仅做「读 refreshToken 快照」与「校验未变后写回新 token」两小段内存操作；
-//   - 网络 I/O（doJSON）在**锁外**执行，带 30s ctx 超时——避免上游 hang 时长时间
-//     独占 a.mu，阻塞同账号的 SaveAtomic / 其他刷新（issue:持锁 120s I/O）。
-//   - 写回前重新校验快照一致性：若锁外期间另一 goroutine 已完成刷新（refreshToken
-//     已变），本次结果直接采用（新 token 已生效），不再重复写回。
+// 并发安全模型（单飞 + 两段式）：
+//   - **单飞**：同一账号（UID）同一时刻只允许一个 refresh 在途，其余调用等待并
+//     原样复用首个结果。上游对 refreshToken 有反重放：RT 被消费后再用会撞 12153
+//     并把整条 RT 链作废，账号从此恒 401、只能人工重新登录。所以单飞在这里是
+//     保号手段，而不只是省流量。
+//   - 首个调用内部仍是两段式：锁内读快照 → 锁外 I/O（30s）→ 锁内校验快照一致后
+//     写回；写回前若发现另一刷新已完成（两 token 同时变化）则直接采用。
+//   - 12153 兜底：若磁盘 auth 文件已被其他进程（server + signin 双进程部署）刷新
+//     过，则采纳磁盘 token 重试一次——进程内单飞挡不住跨进程竞态。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	key := a.UID
+	if key == "" {
+		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
+		key = fmt.Sprintf("%p", a)
+	}
+	c.refreshMu.Lock()
+	if c.refreshInFlight == nil {
+		c.refreshInFlight = make(map[string]*refreshFlight)
+	}
+	if f, ok := c.refreshInFlight[key]; ok {
+		c.refreshMu.Unlock()
+		<-f.done
+		return f.err
+	}
+	f := &refreshFlight{done: make(chan struct{})}
+	c.refreshInFlight[key] = f
+	c.refreshMu.Unlock()
+
+	err := c.refreshTokenOnce(a)
+	if err != nil && isSessionGone(err) && adoptNewerTokensFromDisk(a) {
+		// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
+		err = c.refreshTokenOnce(a)
+	}
+
+	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终 err。
+	f.err = err
+	close(f.done)
+	c.refreshMu.Lock()
+	delete(c.refreshInFlight, key)
+	c.refreshMu.Unlock()
+	return err
+}
+
+// refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。
+type refreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// isSessionGone 判定错误是否为「会话/RT 已被上游判失效」——12153（应用层判死）
+// 或 401 吊销页（边缘层拒绝）。两者都是「这条 RT 已经不能用了」，因此都可能由
+// 「另一进程刚 rotate 过、而本进程拿的是旧 RT」引起，都值得查一次磁盘兜底。
+func isSessionGone(err error) bool {
+	var ue *Error
+	return errors.As(err, &ue) && (ue.Kind == ErrSessionDead || ue.Kind == ErrSessionRevoked)
+}
+
+// adoptNewerTokensFromDisk 在 refresh 失败后读回 auth 文件：若磁盘 RT 与内存不同
+// （另一进程已刷新并写回），采纳磁盘 token 并返回 true，供调用方重试一次。
+// 读文件失败、解析失败、RT 一致均返回 false（不改内存状态），保持失败语义。
+func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+	if a.FilePath == "" {
+		return false
+	}
+	raw, err := os.ReadFile(a.FilePath)
+	if err != nil {
+		return false
+	}
+	disk, err := auth.Parse(raw)
+	if err != nil || strings.TrimSpace(disk.RefreshToken) == "" {
+		return false
+	}
+	a.Lock()
+	defer a.Unlock()
+	if disk.RefreshToken == a.RefreshToken {
+		return false
+	}
+	a.AccessToken = disk.AccessToken
+	a.RefreshToken = disk.RefreshToken
+	if disk.ExpiresAt > 0 {
+		a.ExpiresAt = disk.ExpiresAt
+	}
+	return true
+}
+
+// refreshTokenOnce 是单次刷新本体（调用方 RefreshToken 已保证同账号串行）。
+//
+// 两段式并发安全：锁内仅做内存读写；网络 I/O（doJSON）在锁外执行，带 30s ctx
+// 超时——避免上游 hang 时长时间独占 a.mu，阻塞同账号的 SaveAtomic。
+func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
 	rtSnapshot := a.RefreshToken
@@ -1058,6 +1213,10 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
+			// 与 doJSON 同口径：header 优先于 body（APISIX 吊销页 body 无特征词）。
+			if IsSessionRevoked(resp.StatusCode, resp.Header) {
+				kind = ErrSessionRevoked
+			}
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
 				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
