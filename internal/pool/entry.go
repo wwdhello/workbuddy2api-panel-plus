@@ -117,6 +117,18 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+	// TokenExpiresAt / TokenRemainingSec / TokenState：access token 的剩余寿命（提前预警，而不是等它失效才发现）。
+	// 由 statusOf 从 auth.ExpiresAtValue() 现算，不持久化（token 每次 refresh 都会换，落盘无意义且会与磁盘 auth 文件漂移）。
+	TokenExpiresAt    time.Time `json:"token_expires_at,omitempty"`
+	TokenRemainingSec int64     `json:"token_remaining_sec,omitempty"`
+	TokenState        string    `json:"token_state,omitempty"`
+	// RenewDead 续期已不可用：refresh 已确认无法再成功（12153 / 401 吊销），
+	// 该号只能靠重新登录救回。与 Disabled 的区别：Disabled 是「连续 N 次后」的终态
+	// 判定，RenewDead 是 refresh 失败即置位的预警标记——早于禁用暴露问题，
+	// 且不改变选号行为（仍是「连续 N 次才禁用」的既有口径，零回归）。
+	RenewDead bool `json:"renew_dead,omitempty"`
+	// RenewDeadReason 置 RenewDead 的原因（供面板展示）。
+	RenewDeadReason string `json:"renew_dead_reason,omitempty"`
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -235,6 +247,11 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	// renewDead 续期已死预警（见 Status.RenewDead）：refresh 明确以「会话失效」类错误
+	// 失败时置位，refresh 成功 / 任意成功 / 人工复活时清零。持久化（stateAccount.RenewDead）：
+	// 重启后仍能看到「这个号要重登」，不必等下一轮 keepalive 重新发现。
+	renewDead       bool
+	renewDeadReason string
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态
@@ -442,6 +459,10 @@ type stateAccount struct {
 	// SessionDeadFails 连续 12153 计数（判定 session 死亡的进度）。持久化以保留
 	// 「重启后连续计数继续累计」。
 	SessionDeadFails int `json:"session_dead_fails"`
+	// RenewDead / RenewDeadReason 续期已死预警（见 entry.renewDead）。持久化以跨重启
+	// 保留「该号需重登」的可见性；清零点同样落盘，重启后不残留旧标记。
+	RenewDead       bool   `json:"renew_dead,omitempty"`
+	RenewDeadReason string `json:"renew_dead_reason,omitempty"`
 	// ConsecutiveFails 连续失败计数（连败降权进度，见 entry.consecutiveFails）。
 	ConsecutiveFails int `json:"consecutive_fails"`
 	// DegradeUntil 连败降权截止（issue #114）。仅未过期才持久化（落盘/恢复均惰性
@@ -537,6 +558,23 @@ const sessionDeadReason = "12153 session dead"
 // 12153 是应用层判死（RT/会话在业务侧失效），401 吊销页是边缘层直接拒绝凭证
 // （多为上游批量回收会话）。运维看到 reason 就能区分该不该怀疑自己的部署。
 const sessionRevokedReason = "upstream 401 session revoked (re-login required)"
+
+// TokenState* 是 Status.TokenState 的取值。
+//   - TokenStateOK：剩余寿命充足（默认）。
+//   - TokenStateExpiring：已进入提前刷新窗口（剩余 < TokenExpiringWindow），下次请求会先 refresh。
+//   - TokenStateRenewDead：续期已不可用（需重登），与 renewDead 同源。
+//   - TokenStateUnknown：auth 无 ExpiresAt（旧文件/上游未给），无法预估。
+const (
+	TokenStateOK        = "ok"
+	TokenStateExpiring  = "expiring"
+	TokenStateRenewDead = "renew_dead"
+	TokenStateUnknown   = "unknown"
+)
+
+// TokenExpiringWindow 剩余寿命低于此值即标 expiring。与 handler 的 RefreshSkew（默认 10m）
+// 同量级：进了这个窗口的账号下一次请求会先刷新，属于「正常提前刷新」而非告警；
+// 面板用它把「快到期、待刷新」与「可用」区分开。
+const TokenExpiringWindow = 10 * time.Minute
 
 // SessionDeadThreshold 暴露连续 12153 的禁用阈值（供 scheduler 日志/运维文档引用）。
 func SessionDeadThreshold() int { return sessionDeadThreshold }

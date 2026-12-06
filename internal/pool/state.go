@@ -56,8 +56,33 @@ func (p *Pool) noteSessionGone(uid, reason string) bool {
 		return false
 	}
 	e.sessionDeadFails = 0
+	// 续期已死预警：到这一步已是连续阈值次会话失效，不可能再自愈（需人工重登）。
+	p.setRenewDeadLocked(e, reason)
 	p.disableLocked(e, reason)
 	return true
+}
+
+// NoteRenewDead 置「续期已死」预警：供 refresh 失败的调用方（keepalive / chat refresh / 面板）
+// 在单次会话失效类错误（12153 / 401 吊销）时调用。与 NoteSessionDead 不同：它**不计数、不禁用**，
+// 只让状态接口/面板提前显示「需重登」。连续阈值次仍由 NoteSessionDead / NoteSessionRevoked 负责。
+//
+// 为什么单次就能预警：死不了的只是「误判」（不禁用就不会误杀），而真死的号能提前一个数量级暴露；
+// 且一旦后续 refresh 成功就会被清零（ClearSessionDead 里连带清），不会长期误报。
+func (p *Pool) NoteRenewDead(uid, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		p.setRenewDeadLocked(e, reason)
+	}
+}
+
+// ClearRenewDead 单独清「续期已死」预警（供不走 ClearSessionDead 的成功路径）。
+func (p *Pool) ClearRenewDead(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		p.clearRenewDeadLocked(e)
+	}
 }
 
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
@@ -67,6 +92,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.sessionDeadFails = 0
+		p.clearRenewDeadLocked(e)
 	}
 }
 
@@ -81,6 +107,7 @@ func (p *Pool) ReviveDisabled(uid string) {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
+		p.clearRenewDeadLocked(e)
 		p.dirty.Store(true)
 	}
 }
@@ -104,6 +131,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.softStreak = 0
 	e.modelCooldowns = nil // 模型级限流豁免随冷却一并清（防泄漏到后续账号级限流）
 	e.sessionDeadFails = 0
+	p.clearRenewDeadLocked(e)
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -196,6 +224,7 @@ func (p *Pool) NoteSuccess(uid string) {
 		e.breakerUntil = time.Time{}
 		e.softStreak = 0
 		e.sessionDeadFails = 0
+		p.clearRenewDeadLocked(e)
 		e.consecutiveFails = 0
 		e.degradeUntil = time.Time{}
 		p.dirty.Store(true)
@@ -587,6 +616,28 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		InFlight:                 int(e.inFlight.Load()),
 		BreakerFails:             e.fails,
 		BreakerUntil:             e.breakerUntil,
+		RenewDead:                e.renewDead,
+		RenewDeadReason:          e.renewDeadReason,
+	}
+	// access token 剩余寿命：一律经 ExpiresAtValue() 加锁读（与 AccessTokenValue 同理：
+	// RefreshToken 在 a.mu 内改写 ExpiresAt，此处直读字段是数据竞争）。剩余按 now 另算。
+	if exp := e.a.ExpiresAtValue(); exp > 0 {
+		rem := exp - now.Unix()
+		if rem < 0 {
+			rem = 0 // 已过期：剩余归零（不往负，避免面板 dur() 取绝对值反而显得还有寿命）
+		}
+		st.TokenExpiresAt = time.Unix(exp, 0)
+		st.TokenRemainingSec = rem
+		st.TokenState = TokenStateOK
+		if time.Duration(rem)*time.Second < TokenExpiringWindow {
+			st.TokenState = TokenStateExpiring
+		}
+	} else {
+		st.TokenState = TokenStateUnknown
+	}
+	if e.renewDead {
+		// 续期已死优先于剩余：剩余寿命再长，下次 refresh 也必大失败。
+		st.TokenState = TokenStateRenewDead
 	}
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。

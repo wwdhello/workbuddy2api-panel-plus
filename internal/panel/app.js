@@ -376,6 +376,30 @@ setTimeout(() => {
 }, 0);
 
 /* ── 账号池 ───────────────────────────────────────────────────────── */
+// tokenLifeChip 账号的 access token 剩余寿命展示（预警而不是等死）。
+// 字段由后端 statusOf 现算：token_state = ok / expiring / renew_dead / unknown。
+//   - renew_dead：续期已不可用（需重登）——红字直接告知。
+//   - expiring ：已进入提前刷新窗口（剩余 < 10m），下次请求会先 refresh——橙字展示倒计时。
+//   - ok       ：橙灰小字展示剩余，不占主状态。
+//   - unknown  ：auth 无 expiresAt，不展示（避免假数据）。
+function tokenLifeChip(s) {
+  if (!s) return '';
+  if (s.token_state === 'renew_dead') {
+    const why = s.renew_dead_reason ? '（' + esc(s.renew_dead_reason) + '）' : '';
+    return '<div class="hint" style="font-size:11.5px;color:var(--bad);margin-top:3px" title="续期已不可用：上游已判定会话/RT 失效，只能重新登录">需重登' + why + '</div>';
+  }
+  if (s.token_state === 'unknown') return '';
+  const rem = Number(s.token_remaining_sec);
+  if (!Number.isFinite(rem)) return '';
+  if (rem <= 0) {
+    return '<div class="hint" style="font-size:11.5px;color:var(--warn);margin-top:3px" title="access token 已过期，下次请求会先刷新">token 已过期</div>';
+  }
+  const warn = s.token_state === 'expiring';
+  const color = warn ? 'var(--warn)' : 'var(--ink-3)';
+  const tip = warn ? 'access token 已进入提前刷新窗口，下次请求会先 refresh' : 'access token 剩余寿命（到期前会自动刷新）';
+  return '<div class="hint" style="font-size:11.5px;color:' + color + ';margin-top:3px" title="' + tip + '">token 剩余 ' + dur(rem) + '</div>';
+}
+
 function renderAccounts(list) {
   const tb = $('accBody');
   if (!list.length) {
@@ -433,7 +457,7 @@ function renderAccounts(list) {
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
       '<td class="who"><div class="nm">' + (s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id">' + esc(short) + '</div></td>' +
-      '<td>' + tag + note + rateLimits + '</td>' +
+      '<td>' + tag + note + rateLimits + tokenLifeChip(s) + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
       '<td class="num">' + (s.in_flight || 0) + '</td>' +

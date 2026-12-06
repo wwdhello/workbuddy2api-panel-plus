@@ -590,6 +590,11 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
+			// 续期已死预警：只要 refresh 是「会话失效」类失败就置位（无论是否已禁用）——
+			// 面板提前显「需重登」，而不是等连续 3 次被禁用才看得出来。
+			if errors.As(err, &ue) && isSessionGoneKind(ue.Kind) {
+				s.cfg.Pool.NoteRenewDead(st.UID, ue.Kind.String())
+			}
 			if errors.As(err, &ue) && !st.Disabled {
 				// 12153（应用层判死）与 401 吊销页（边缘层拒绝）共用同一连续计数：
 				// 处置相同（都需重登），共用计数才不会出现「两种死法各 2 次永不判死」。
@@ -606,11 +611,17 @@ func (s *Scheduler) RunKeepaliveNow() {
 			}
 			continue
 		}
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数（含续期已死预警），失败不该累计
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}
 	}
+}
+
+// isSessionGoneKind 判定错误分类是否为「会话/RT 已被上游判失效」（需人工重登）。
+// 两者处置完全一致（连续计数 + 同阈值），此处单独抽出仅用于 renew_dead 预警。
+func isSessionGoneKind(k upstream.ErrKind) bool {
+	return k == upstream.ErrSessionDead || k == upstream.ErrSessionRevoked
 }
 
 // RunBalanceRefreshNow 并发查询余额并更新池内 credits。
@@ -644,6 +655,11 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
 				var ue *upstream.Error
 				if errors.As(err, &ue) {
+					if isSessionGoneKind(ue.Kind) {
+						// 余额查询报会话失效（不是 refresh）同样预警：它证明这条
+						// access token 已不可用，而不仅是快到期。
+						s.cfg.Pool.NoteRenewDead(uid, ue.Kind.String())
+					}
 					switch ue.Kind {
 					case upstream.ErrSessionDead:
 						if s.cfg.Pool.NoteSessionDead(uid) {

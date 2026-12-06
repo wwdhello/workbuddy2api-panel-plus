@@ -5,6 +5,7 @@ package upstream
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1001,10 +1002,20 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	c.refreshInFlight[key] = f
 	c.refreshMu.Unlock()
 
+	// rtUsed 记**本次实际发出**的那条 RT（调用前快照）：失败后内存 RT 可能已被
+	// 并发刷新/磁盘兜底替换，事后取值会把「哪条 RT 失败」记错。
+	rtUsed := a.RefreshTokenValue()
 	err := c.refreshTokenOnce(a)
+	if err != nil {
+		logRefreshFailure(a, rtUsed, refreshErrCode(err), err)
+	}
 	if err != nil && isSessionGone(err) && adoptNewerTokensFromDisk(a) {
 		// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
+		rtUsed = a.RefreshTokenValue() // 兜底后换过 RT：审计行记新的那条
 		err = c.refreshTokenOnce(a)
+		if err != nil {
+			logRefreshFailure(a, rtUsed, refreshErrCode(err), err)
+		}
 	}
 
 	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终 err。
@@ -1020,6 +1031,18 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 type refreshFlight struct {
 	done chan struct{}
 	err  error
+}
+
+// refreshErrCode 把 refresh 失败压成一行可聚合的结果码：上游结构化错误取 Kind 的
+// 字符串（session_dead / session_revoked / client / server…），其余（传输层超时、
+// 响应缺 accessToken、无 RT）取固定兜底码。供 logRefreshFailure 打 code= 字段——
+// 运维按 code 聚合计数即可判断「是上游批量回收（多号同一 code）还是本机问题」。
+func refreshErrCode(err error) string {
+	var ue *Error
+	if errors.As(err, &ue) {
+		return ue.Kind.String()
+	}
+	return "transport"
 }
 
 // isSessionGone 判定错误是否为「会话/RT 已被上游判失效」——12153（应用层判死）
@@ -1056,6 +1079,56 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 		a.ExpiresAt = disk.ExpiresAt
 	}
 	return true
+}
+
+// rtJTI 取 refresh token 的 jti 前 12 位（JWT 形态）；非 JWT（不透明 token）返回空串。
+//
+// 为什么只取 jti：refresh 失败日志需要「这条 RT 是哪一条」的稳定标识，才能判断
+// 「同一批号在同一时刻一起失效」是否上游批量回收——但绝不能把 RT 原文（哪怕前几位）
+// 写进日志：RT 是可直接换取 access token 的凭据，日志文件/面板日志环的扩散面远大于
+// auths/ 目录。jti 是 JWT 载荷里的令牌唯一 ID（不可用于换 token），且同一批签发的
+// 令牌 jti 无公共前缀可比对，故只作「这一次失败用的是哪条令牌」的关联键，不作批次推断。
+//
+// 只解析 base64url 载荷（不验签）：此处纯观测用途，不参与任何鉴权决策；解析失败一律
+// 返回空串，绝不因日志而影响刷新主流程。
+func rtJTI(rt string) string {
+	parts := strings.Split(strings.TrimSpace(rt), ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		JTI string `json:"jti"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return ""
+	}
+	if len(claims.JTI) > 12 {
+		return claims.JTI[:12]
+	}
+	return claims.JTI
+}
+
+// logRefreshFailure 打一条结构化的 refresh 失败审计行。
+//
+// 字段口径（全部可 grep / 可聚合）：
+//   - uid8 + 昵称：与全仓 logfmt.Label 一致，认人 + 定位。
+//   - ts：Unix 秒（行首已有 log 包时间戳，机器聚合用 ts 更省事）。
+//   - rt_jti12：本次刷新实际发出的那条 RT 的 jti 前 12 位（见 rtJTI：非 JWT 为空）。
+//     用于回答「是不是同一条 RT 反复失败」「失败后换没换新 RT」。
+//   - code：结果码。上游结构化错误取 Kind（session_dead / session_revoked / client…）；
+//     非 *Error（网络超时、响应缺 accessToken、磁盘兜底后仍失败）取 errKind 兜底串。
+//
+// 为什么值得单独一行：此前 refresh 失败只散在各调用方的普通日志里（keepalive / chat
+// 各打各的），既没有 RT 标识也没有统一结果码，运维无法判断「号池集体失效」是上游
+// 批量回收（多号同一时刻、同一 code）还是本机部署问题（单号、零散、传输层错误）。
+// 打出 rt_jti + code 后可直接按 code 聚合计数。
+func logRefreshFailure(a *auth.Auth, rt, code string, err error) {
+	log.Printf("WARN: [upstream] refresh_failed acct=%s ts=%d rt_jti=%s code=%s err=%v",
+		logfmt.Label(a.UID, a.Nickname), time.Now().Unix(), rtJTI(rt), code, err)
 }
 
 // refreshTokenOnce 是单次刷新本体（调用方 RefreshToken 已保证同账号串行）。

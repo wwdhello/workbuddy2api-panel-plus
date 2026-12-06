@@ -15,6 +15,7 @@
 //	breakerUntil       ← recordBreakerFailureLocked（Cooldown/NoteError 喂入）；NoteSuccess 清
 //	softStreak         ← Cooldown(CoolSoft)/CooldownSoftForModel；NoteSuccess 清（revive 保留：与余额无关）
 //	sessionDeadFails   ← NoteSessionDead；ClearSessionDead/NoteSuccess/ReviveDisabled 清
+//	renewDead          ← NoteRenewDead / noteSessionGone 达阈；ClearSessionDead/NoteSuccess/Revive 清
 //
 // 关键正交性（疑点 4 修正）：
 //   - 冷却域（until/coolKind/softStreak/modelCooldowns）与熔断器（fails/retryCount/
@@ -48,6 +49,31 @@ func (e *entry) clearCoolingLocked() {
 //
 // 熔断器保留：熔断是「连续 5xx 失败」信号（与授权/会话无关），禁用后再复活时
 // 熔断观测仍有效，不应被禁用覆盖。
+// setRenewDeadLocked 置续期已死预警（见 Status.RenewDead）。仅记录，不改变选号行为：
+// 账号仍可选，直到连续阈值次失败被 disableLocked 禁用。调用方必须已持有 p.mu。
+//
+// 为什么不直接 Disable：12153 / 401 单次判定会误杀健康号（P0-1：13 个 disabled 号全是历史误判），
+// 故连续阈值语义不动；预警只是让面板/运维提前看到「这个号快要重登」。
+func (p *Pool) setRenewDeadLocked(e *entry, reason string) {
+	if e.renewDead && e.renewDeadReason == reason {
+		return // 同因已置位：不重复置脏（避免每次失败都触发落盘）
+	}
+	e.renewDead = true
+	e.renewDeadReason = reason
+	p.dirty.Store(true)
+}
+
+// clearRenewDeadLocked 清续期已死预警：账号被证明未死的任何时刻（refresh 成功 / chat 成功 /
+// 人工复活）都要清——否则面板会长期显「需重登」而实际无事。调用方必须已持有 p.mu。
+func (p *Pool) clearRenewDeadLocked(e *entry) {
+	if !e.renewDead {
+		return
+	}
+	e.renewDead = false
+	e.renewDeadReason = ""
+	p.dirty.Store(true)
+}
+
 func (p *Pool) disableLocked(e *entry, reason string) {
 	e.clearCoolingLocked()
 	e.disabled = true

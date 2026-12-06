@@ -586,6 +586,11 @@ func (p *Panel) noteSessionGone(uid, nick string, err error) {
 	if !errors.As(err, &ue) {
 		return
 	}
+	// 续期已死预警：单号操作（余额/签到）碰到会话失效就提前打标，
+	// 用户不必等连续 3 次被禁用才知道要重登。
+	if ue.Kind == upstream.ErrSessionDead || ue.Kind == upstream.ErrSessionRevoked {
+		p.cfg.Pool.NoteRenewDead(uid, ue.Kind.String())
+	}
 	switch ue.Kind {
 	case upstream.ErrSessionDead:
 		if p.cfg.Pool.NoteSessionDead(uid) {

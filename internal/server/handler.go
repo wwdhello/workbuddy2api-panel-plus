@@ -918,6 +918,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
+				if errors.As(err, &ue) && (ue.Kind == upstream.ErrSessionDead || ue.Kind == upstream.ErrSessionRevoked) {
+					// 续期已死预警：本次 refresh 就是因为会话失效失败的，提前打标。
+					// 不禁用（连续阈值语义不变），只是让面板/状态接口提前显「需重登」。
+					h.cfg.Pool.NoteRenewDead(acct.UID, ue.Kind.String())
+				}
 				switch {
 				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead:
 					// 与 keepalive / chat 错误路径同口径：连续计数，不一次判死。
