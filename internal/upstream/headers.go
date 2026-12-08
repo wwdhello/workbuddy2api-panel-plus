@@ -378,6 +378,10 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	c.injectCodeBuddyRequest(req)
+	// X-Machine-ID / X-Session-ID：billing 域不走 CommonHeaders，必须单独注入。
+	// 与 chat/refresh 使用同一 uid 派生值，避免同一会话在 billing 域被上游视为
+	// 「无设备身份的裸 Bearer」而触发不一致的风控形态（issue #514）。
+	c.injectAccountStableHeaders(req, a)
 	// Accept-Language 按 realm 切（D5，billing 域未走 CommonHeaders，单独注入）。
 	req.Header.Set("Accept-Language", acceptLanguageFor(a))
 	if c != nil && c.UserAgent != "" {
